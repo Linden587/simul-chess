@@ -1,0 +1,597 @@
+import React, { useState, useEffect } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, doc, setDoc, onSnapshot, updateDoc, getDoc } from 'firebase/firestore';
+import { Info, Moon, Sun, MonitorSmartphone, Globe, Copy, X, Power } from 'lucide-react';
+
+// --- Firebase Initialization ---
+const firebaseConfigStr = import.meta.env.VITE_FIREBASE_CONFIG || (typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+let app, auth, db;
+try {
+  const firebaseConfig = JSON.parse(firebaseConfigStr);
+  if (Object.keys(firebaseConfig).length > 0) {
+    app = initializeApp(firebaseConfig);
+    auth = getAuth(app);
+    db = getFirestore(app);
+  }
+} catch (e) {
+  console.warn("Firebase config not found or invalid.");
+}
+const appId = import.meta.env.VITE_APP_ID || (typeof __app_id !== 'undefined' ? __app_id : 'simul-chess-5x5');
+
+// --- Game Constants & Logic ---
+const PIECES = {
+  wK: { type: 'K', color: 'w', val: 6 },
+  wQ: { type: 'Q', color: 'w', val: 5 },
+  wR: { type: 'R', color: 'w', val: 4 },
+  wB: { type: 'B', color: 'w', val: 3 },
+  wN: { type: 'N', color: 'w', val: 3 },
+  wP: { type: 'P', color: 'w', val: 1 },
+  bK: { type: 'K', color: 'b', val: 6 },
+  bQ: { type: 'Q', color: 'b', val: 5 },
+  bR: { type: 'R', color: 'b', val: 4 },
+  bB: { type: 'B', color: 'b', val: 3 },
+  bN: { type: 'N', color: 'b', val: 3 },
+  bP: { type: 'P', color: 'b', val: 1 },
+};
+
+const INITIAL_BOARD = [
+  ['bR', 'bN', 'bK', 'bQ', 'bB'],
+  ['bP', 'bP', 'bP', 'bP', 'bP'],
+  [null, null, null, null, null],
+  ['wP', 'wP', 'wP', 'wP', 'wP'],
+  ['wR', 'wN', 'wK', 'wQ', 'wB']
+];
+
+const PIECE_PATHS = {
+  P: <g><path d="M 22.5 9 C 19.5 9 17 11.5 17 14.5 C 17 17 18.5 19 20.5 19.5 C 18 21.5 16 26 15 31 L 30 31 C 29 26 27 21.5 24.5 19.5 C 26.5 19 28 17 28 14.5 C 28 11.5 25.5 9 22.5 9 z M 14 34 L 31 34 L 31 37 L 14 37 z"/></g>,
+  N: <g><path d="M 22,10 C 32.5,11 38.5,18 38,39 L 15,39 C 15,30 25,32.5 23,18"/><path d="M 24,18 C 24.38,20.91 18.45,25.37 16,27 C 13,29 13.18,31.34 11,31 C 9.958,30.06 12.41,27.96 11,28 C 10,28 11.19,29.23 10,30 C 9,30 5.997,31 6,26 C 6,24 12,14 12,14 C 12,14 13.89,12.1 14,10.5 C 13.27,9.506 13.5,8.5 13.5,7.5 C 14.5,6.5 16.5,10 16.5,10 L 18.5,10 C 18.5,10 19.28,8.008 21,7 C 22,7 22,10 22,10" /></g>,
+  B: <g><path d="M 9,36 L 36,36 L 36,39 L 9,39 z M 12,32 L 33,32 L 33,36 L 12,36 z M 15,29 L 30,29 L 32.5,32 L 12.5,32 z" /><path d="M 15,29 C 15,29 15,22 17,20 C 19,18 19.5,17 19.5,17 L 19.5,15 C 19.5,15 19.5,13.5 18,13.5 C 16.5,13.5 16.5,11.5 18,11.5 C 19.5,11.5 20,13.5 20,13.5 L 20,11 L 22.5,11 C 22.5,11 22.5,8.5 20,8.5 C 20,8.5 20,6.5 22.5,6.5 C 25,6.5 25,8.5 25,8.5 C 22.5,8.5 22.5,11 22.5,11 L 25,11 L 25,13.5 C 25,13.5 25.5,11.5 27,11.5 C 28.5,11.5 28.5,13.5 27,13.5 C 25.5,13.5 25.5,15 25.5,15 L 25.5,17 C 25.5,17 26,18 28,20 C 30,22 30,29 30,29 z" /></g>,
+  R: <g><path d="M 9,39 L 36,39 L 36,36 L 9,36 z M 12,36 L 12,32 L 33,32 L 33,36 z M 11,14 L 11,9 L 15,9 L 15,11 L 20,11 L 20,9 L 25,9 L 25,11 L 30,11 L 30,9 L 34,9 L 34,14" /><path d="M 34,14 L 31,17 L 14,17 L 11,14 M 31,17 L 31,29.5 L 14,29.5 L 14,17 M 31,29.5 L 32.5,32 L 12.5,32 L 14,29.5" /></g>,
+  Q: <g><path d="M 9,39 L 36,39 L 36,36 L 9,36 z M 12,36 L 12,32 L 33,32 L 33,36 z M 11.5,32 L 33.5,32 L 33.5,30 L 11.5,30 z" /><path d="M 9,26 C 17.5,24.5 30,24.5 36,26 L 38,14 L 31,25 L 27,11 L 22.5,24 L 18,11 L 14,25 L 7,14 z" /></g>,
+  K: <g><path d="M 9,39 L 36,39 L 36,36 L 9,36 z M 12,36 L 12,32 L 33,32 L 33,36 z M 11.5,32 L 33.5,32 L 33.5,30 L 11.5,30 z" /><path d="M 22.5,11.63 L 22.5,6 L 20,6 L 20,11.63 L 15,11.63 L 15,14 L 20,14 L 20,19 L 25,19 L 25,14 L 30,14 L 30,11.63 L 25,11.63 L 25,6 L 22.5,6 z M 22.5,25 C 22.5,25 27,17.5 35.5,14.5 C 35.5,14.5 31.5,25 31.5,25 L 13.5,25 C 13.5,25 9.5,14.5 9.5,14.5 C 18,17.5 22.5,25 22.5,25 z" /></g>
+};
+
+const PieceIcon = ({ piece, theme }) => {
+  const type = piece[1];
+  const color = piece[0];
+  const isWhite = color === 'w';
+  
+  const fillClass = isWhite 
+    ? (theme === 'dark' ? 'fill-[#EDEAE2]' : 'fill-[#F3EFE6]')
+    : (theme === 'dark' ? 'fill-[#121212]' : 'fill-[#1C1C1C]');
+    
+  const strokeClass = isWhite
+    ? (theme === 'dark' ? 'stroke-[#121212]' : 'stroke-[#1C1C1C]')
+    : (theme === 'dark' ? 'stroke-[#EDEAE2]' : 'stroke-[#F3EFE6]');
+
+  return (
+    <svg 
+        viewBox="0 0 45 45" 
+        className={`w-full h-full transition-all duration-300 ${fillClass} ${strokeClass}`}
+        strokeWidth="1.5"
+        strokeLinejoin="round"
+    >
+      {PIECE_PATHS[type]}
+    </svg>
+  );
+};
+
+// Movement Validation considering Take Switch
+const getPseudoLegalMoves = (board, x, y, color, takeSwitchActive) => {
+  const pieceStr = board[y][x];
+  if (!pieceStr || PIECES[pieceStr].color !== color) return [];
+  const piece = PIECES[pieceStr];
+  const moves = [];
+  
+  const addIfValid = (nx, ny) => {
+    if (nx >= 0 && nx < 5 && ny >= 0 && ny < 5) {
+      const targetPiece = board[ny][nx];
+      if (!targetPiece) {
+        moves.push({ x: nx, y: ny });
+        return true; 
+      }
+      const isFriendly = PIECES[targetPiece].color === color;
+      if (!isFriendly || takeSwitchActive) {
+        moves.push({ x: nx, y: ny });
+      }
+      return false; 
+    }
+    return false;
+  };
+
+  const slide = (dx, dy) => {
+    let nx = x + dx, ny = y + dy;
+    while (addIfValid(nx, ny)) { nx += dx; ny += dy; }
+  };
+
+  if (piece.type === 'P') {
+    const dir = color === 'w' ? -1 : 1;
+    if (y + dir >= 0 && y + dir < 5) {
+      if (!takeSwitchActive && !board[y + dir][x]) moves.push({ x, y: y + dir });
+      if (x - 1 >= 0) {
+        const t = board[y + dir][x - 1];
+        if (takeSwitchActive || (t && PIECES[t].color !== color)) moves.push({ x: x - 1, y: y + dir });
+      }
+      if (x + 1 < 5) {
+        const t = board[y + dir][x + 1];
+        if (takeSwitchActive || (t && PIECES[t].color !== color)) moves.push({ x: x + 1, y: y + dir });
+      }
+    }
+  } else if (piece.type === 'N') {
+    const jumps = [[-1,-2], [1,-2], [-2,-1], [2,-1], [-2,1], [2,1], [-1,2], [1,2]];
+    jumps.forEach(([dx, dy]) => addIfValid(x + dx, y + dy));
+  } else if (piece.type === 'K') {
+    const dirs = [[-1,-1], [0,-1], [1,-1], [-1,0], [1,0], [-1,1], [0,1], [1,1]];
+    if (takeSwitchActive) dirs.push([0, 0]);
+    dirs.forEach(([dx, dy]) => addIfValid(x + dx, y + dy));
+  } else if (piece.type === 'R') {
+    [[0,-1], [0,1], [-1,0], [1,0]].forEach(([dx, dy]) => slide(dx, dy));
+  } else if (piece.type === 'B') {
+    [[-1,-1], [1,-1], [-1,1], [1,1]].forEach(([dx, dy]) => slide(dx, dy));
+  } else if (piece.type === 'Q') {
+    [[-1,-1], [0,-1], [1,-1], [-1,0], [1,0], [-1,1], [0,1], [1,1]].forEach(([dx, dy]) => slide(dx, dy));
+  }
+  return moves;
+};
+
+const getLegalMoves = (board, x, y, color, takeSwitchActive) => {
+  // Completely bypass standard chess "check" and "checkmate" restrictions
+  // Players are explicitly allowed to move into or remain in threatened squares
+  return getPseudoLegalMoves(board, x, y, color, takeSwitchActive);
+};
+
+// Engine
+const resolveTurn = (currentBoard, wMoveOrig, bMoveOrig) => {
+  let nextBoard = currentBoard.map(row => [...row]);
+  
+  let wExecutes = true;
+  let bExecutes = true;
+
+  // Resolve Take Switch logic
+  if (wMoveOrig && wMoveOrig.ts) {
+    // ONLY executes if opponent's move has the exact same destination square
+    wExecutes = bMoveOrig && bMoveOrig.toX === wMoveOrig.toX && bMoveOrig.toY === wMoveOrig.toY;
+  }
+
+  if (bMoveOrig && bMoveOrig.ts) {
+    // ONLY executes if opponent's move has the exact same destination square
+    bExecutes = wMoveOrig && wMoveOrig.toX === bMoveOrig.toX && wMoveOrig.toY === bMoveOrig.toY;
+  }
+
+  const wMove = wExecutes ? wMoveOrig : null;
+  const bMove = bExecutes ? bMoveOrig : null;
+
+  let wPiece = null, bPiece = null;
+  
+  if (wMove) {
+    wPiece = currentBoard[wMove.fromY][wMove.fromX];
+    nextBoard[wMove.fromY][wMove.fromX] = null;
+  }
+  if (bMove) {
+    bPiece = currentBoard[bMove.fromY][bMove.fromX];
+    nextBoard[bMove.fromY][bMove.fromX] = null;
+  }
+
+  const promote = (piece, y) => {
+    if (piece === 'wP' && y === 0) return 'wQ';
+    if (piece === 'bP' && y === 4) return 'bQ';
+    return piece;
+  };
+
+  if (wMove && bMove) {
+    const isSwap = wMove.toX === bMove.fromX && wMove.toY === bMove.fromY && 
+                   bMove.toX === wMove.fromX && bMove.toY === wMove.fromY;
+    const isCollision = wMove.toX === bMove.toX && wMove.toY === bMove.toY;
+
+    if (isCollision) {
+      let wWins = false;
+      let bWins = false;
+      let tie = false;
+
+      // Take Switch Assassin Rule
+      if (isCollision && wMove.ts && !bMove.ts) {
+        wWins = true;
+      } else if (isCollision && !wMove.ts && bMove.ts) {
+        bWins = true;
+      } else {
+        // Standard Hierarchy
+        const vW = PIECES[wPiece].val;
+        const vB = PIECES[bPiece].val;
+        if (vW > vB) wWins = true;
+        else if (vB > vW) bWins = true;
+        else tie = true;
+      }
+      
+      if (wWins) {
+        nextBoard[wMove.toY][wMove.toX] = promote(wPiece, wMove.toY);
+      } else if (bWins) {
+        nextBoard[bMove.toY][bMove.toX] = promote(bPiece, bMove.toY);
+      } else if (tie) {
+        nextBoard[wMove.toY][wMove.toX] = null;
+      }
+    } else {
+      nextBoard[wMove.toY][wMove.toX] = promote(wPiece, wMove.toY);
+      nextBoard[bMove.toY][bMove.toX] = promote(bPiece, bMove.toY);
+    }
+  } else {
+    if (wMove) nextBoard[wMove.toY][wMove.toX] = promote(wPiece, wMove.toY);
+    if (bMove) nextBoard[bMove.toY][bMove.toX] = promote(bPiece, bMove.toY);
+  }
+
+  let wKing = false, bKing = false;
+  for(let y=0; y<5; y++) {
+    for(let x=0; x<5; x++) {
+      if(nextBoard[y][x] === 'wK') wKing = true;
+      if(nextBoard[y][x] === 'bK') bKing = true;
+    }
+  }
+
+  let status = 'playing';
+  if (!wKing && !bKing) status = 'draw';
+  else if (!wKing) status = 'b_win';
+  else if (!bKing) status = 'w_win';
+
+  return { newBoard: nextBoard, status };
+};
+
+
+export default function App() {
+  const [theme, setTheme] = useState('dark');
+  const [view, setView] = useState('menu');
+  const [rulesOpen, setRulesOpen] = useState(false);
+  const [user, setUser] = useState(null);
+  
+  const [board, setBoard] = useState(INITIAL_BOARD);
+  const [wMove, setWMove] = useState(null);
+  const [bMove, setBMove] = useState(null);
+  const [wLocked, setWLocked] = useState(false);
+  const [bLocked, setBLocked] = useState(false);
+  
+  const [gameStatus, setGameStatus] = useState('playing'); 
+  const [turn, setTurn] = useState(1);
+  const [activeLocalPlayer, setActiveLocalPlayer] = useState('w');
+  const [showInterstitial, setShowInterstitial] = useState(false);
+  const [selectedSquare, setSelectedSquare] = useState(null);
+  const [legalMoves, setLegalMoves] = useState([]);
+  
+  // Take Switch State
+  const [takeSwitchEnabled, setTakeSwitchEnabled] = useState(false);
+
+  const [roomCode, setRoomCode] = useState('');
+  const [playerColor, setPlayerColor] = useState(null); 
+  const [joinInput, setJoinInput] = useState('');
+
+  useEffect(() => {
+    if (!auth) return;
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch(e) {}
+    };
+    initAuth();
+    const unsub = onAuthStateChanged(auth, u => setUser(u));
+    return () => unsub();
+  }, []);
+
+  useEffect(() => {
+    if (view !== 'online' || !roomCode || !user || !db) return;
+    const roomRef = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', roomCode);
+    const unsub = onSnapshot(roomRef, (docSnap) => {
+      if (docSnap.exists()) {
+        const data = docSnap.data();
+        setBoard(JSON.parse(data.board));
+        setWLocked(data.wLocked);
+        setBLocked(data.bLocked);
+        setWMove(data.wMove ?? null);
+        setBMove(data.bMove ?? null);
+        setGameStatus(data.status);
+        setTurn(data.turn);
+        
+        if (data.wLocked && data.bLocked && playerColor === 'w') {
+            const { newBoard, status } = resolveTurn(JSON.parse(data.board), data.wMove, data.bMove);
+            setTimeout(() => {
+                updateDoc(roomRef, {
+                    board: JSON.stringify(newBoard),
+                    wMove: null, bMove: null,
+                    wLocked: false, bLocked: false,
+                    status: status, turn: data.turn + 1
+                });
+            }, 1000); 
+        }
+      }
+    }, (error) => {
+      console.error("Error listening to room:", error);
+    });
+    return () => unsub();
+  }, [view, roomCode, user, playerColor]);
+
+  useEffect(() => {
+    if (view === 'local' && wLocked && bLocked && gameStatus === 'playing') {
+       const { newBoard, status } = resolveTurn(board, wMove, bMove);
+       setTimeout(() => {
+           setBoard(newBoard);
+           setGameStatus(status);
+           setWMove(null); setBMove(null);
+           setWLocked(false); setBLocked(false);
+           setTurn(t => t + 1);
+           setActiveLocalPlayer('w');
+           setShowInterstitial(true);
+           setTakeSwitchEnabled(false);
+       }, 500); 
+    }
+  }, [wLocked, bLocked, view, board, wMove, bMove, gameStatus]);
+
+
+  const startLocal = () => {
+    setBoard(INITIAL_BOARD); setWMove(null); setBMove(null); setWLocked(false); setBLocked(false);
+    setGameStatus('playing'); setTurn(1); setActiveLocalPlayer('w'); setShowInterstitial(false);
+    setSelectedSquare(null); setLegalMoves([]); setTakeSwitchEnabled(false); setView('local');
+  };
+
+  const createRoom = async () => {
+    if (!user || !db) return;
+    const code = Math.random().toString(36).substring(2, 6).toUpperCase();
+    const roomRef = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', code);
+    await setDoc(roomRef, {
+        host: user.uid, guest: null,
+        board: JSON.stringify(INITIAL_BOARD),
+        wMove: null, bMove: null,
+        wLocked: false, bLocked: false,
+        status: 'playing', turn: 1
+    });
+    setRoomCode(code);
+    setPlayerColor('w');
+    setTakeSwitchEnabled(false);
+    setView('online');
+  };
+
+  const joinRoom = async () => {
+    if (!user || !db || !joinInput) return;
+    const code = joinInput.toUpperCase();
+    const roomRef = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', code);
+    const r = await getDoc(roomRef);
+    if(r.exists() && !r.data().guest) {
+        await updateDoc(roomRef, { guest: user.uid });
+        setRoomCode(code);
+        setPlayerColor('b');
+        setTakeSwitchEnabled(false);
+        setView('online');
+    }
+  };
+
+  const handleSquareClick = (x, y) => {
+    if (gameStatus !== 'playing') return;
+    // In local mode, use the player whose turn it is. In online mode, use this
+    // browser's assigned color. Keeping these separate avoids the local default
+    // (white) accidentally overriding a black online player's identity.
+    const color = view === 'local' ? activeLocalPlayer : playerColor;
+    if (!color) return;
+    const hasLocked = color === 'w' ? wLocked : bLocked;
+    if (hasLocked) return;
+
+    const move = legalMoves.find(m => m.x === x && m.y === y);
+    if (move && selectedSquare) {
+      const chosenMove = { fromX: selectedSquare.x, fromY: selectedSquare.y, toX: x, toY: y, ts: takeSwitchEnabled };
+      if (color === 'w') setWMove(chosenMove);
+      else setBMove(chosenMove);
+      setSelectedSquare(null);
+      setLegalMoves([]);
+      return;
+    }
+
+    if (board[y][x] && PIECES[board[y][x]].color === color) {
+      setSelectedSquare({ x, y });
+      setLegalMoves(getLegalMoves(board, x, y, color, takeSwitchEnabled));
+    } else {
+      setSelectedSquare(null);
+      setLegalMoves([]);
+    }
+  };
+
+  // Re-calculate legal moves instantly if Take Switch changes while a square is selected
+  useEffect(() => {
+      if (selectedSquare) {
+          const color = (view === 'local' ? activeLocalPlayer : playerColor) || 'w';
+          setLegalMoves(getLegalMoves(board, selectedSquare.x, selectedSquare.y, color, takeSwitchEnabled));
+      }
+  }, [takeSwitchEnabled, selectedSquare, board, activeLocalPlayer, playerColor, view]);
+
+
+  const lockInMove = async () => {
+      const isW = (view === 'local' && activeLocalPlayer === 'w') || (view === 'online' && playerColor === 'w');
+      
+      if (view === 'local') {
+          if (isW) { setWLocked(true); setActiveLocalPlayer('b'); setShowInterstitial(true); setTakeSwitchEnabled(false); }
+          else { setBLocked(true); setTakeSwitchEnabled(false); }
+      } else {
+          const roomRef = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', roomCode);
+          if (isW) await updateDoc(roomRef, { wMove, wLocked: true });
+          else await updateDoc(roomRef, { bMove, bLocked: true });
+          setTakeSwitchEnabled(false);
+      }
+      setSelectedSquare(null); setLegalMoves([]);
+  };
+
+  const themeClasses = theme === 'dark' 
+    ? 'bg-[#121212] text-[#EDEAE2] border-[#2A2A2A]' 
+    : 'bg-[#F3EFE6] text-[#1C1C1C] border-[#D5CEC0]';
+
+  const isFlipped = (view === 'local' && activeLocalPlayer === 'b') || (view === 'online' && playerColor === 'b');
+  const displayRows = isFlipped ? [4, 3, 2, 1, 0] : [0, 1, 2, 3, 4];
+  const displayCols = isFlipped ? [4, 3, 2, 1, 0] : [0, 1, 2, 3, 4];
+
+  return (
+    <div className={`min-h-screen w-full flex flex-col font-sans transition-colors duration-300 touch-manipulation ${themeClasses}`}>
+      <header className={`p-4 flex justify-between items-center border-b ${theme === 'dark' ? 'border-[#2A2A2A]' : 'border-[#D5CEC0]'}`}>
+        <h1 className="text-lg sm:text-xl font-bold tracking-widest uppercase truncate">Simul-Chess 5x5</h1>
+        <div className="flex gap-2 sm:gap-4 shrink-0">
+            <button onClick={() => setRulesOpen(true)} className="p-3 border border-current hover:opacity-70 transition-opacity">
+                <Info size={20} />
+            </button>
+            <button onClick={() => setTheme(t => t === 'dark' ? 'light' : 'dark')} className="p-3 border border-current hover:opacity-70 transition-opacity">
+                {theme === 'dark' ? <Sun size={20} /> : <Moon size={20} />}
+            </button>
+        </div>
+      </header>
+
+      <main className="flex-1 flex flex-col items-center justify-center p-4 relative">
+        {view === 'menu' && (
+          <div className={`w-full max-w-md p-6 sm:p-8 border ${theme === 'dark' ? 'border-[#2A2A2A] bg-[#1E1E1E]' : 'border-[#D5CEC0] bg-[#EAE4D7]'} flex flex-col gap-6 mx-auto`}>
+            <h2 className="text-2xl font-bold uppercase text-center mb-2 border-b pb-4 border-current">Select Mode</h2>
+            <button onClick={startLocal} className="w-full flex items-center justify-center gap-3 p-4 sm:p-5 border border-current hover:bg-current hover:text-white dark:hover:text-black transition-colors uppercase font-bold tracking-wider">
+               <MonitorSmartphone size={24} /> Pass & Play
+            </button>
+            <div className="border-t border-current my-1"></div>
+            <button onClick={createRoom} disabled={!user || !db} className={`w-full flex items-center justify-center gap-3 p-4 sm:p-5 border border-current hover:bg-current hover:text-white dark:hover:text-black transition-colors uppercase font-bold tracking-wider ${(!user || !db) ? 'opacity-50 cursor-not-allowed' : ''}`}>
+               <Globe size={24} /> {!db ? 'Online Setup Required' : !user ? 'Connecting...' : 'Host Online'}
+            </button>
+            {!db && <p className="text-xs opacity-70 text-center -mt-4">Pass &amp; Play works now. Online rooms require Firebase setup.</p>}
+            <div className="flex flex-col sm:flex-row gap-2 mt-2">
+                <input 
+                    type="text" placeholder="ROOM CODE" maxLength={4}
+                    className={`flex-1 p-4 sm:p-5 border ${theme === 'dark' ? 'border-[#2A2A2A] bg-[#121212]' : 'border-[#D5CEC0] bg-[#F3EFE6]'} outline-none uppercase font-mono text-center tracking-[0.5em] w-full`}
+                    value={joinInput} onChange={e => setJoinInput(e.target.value)}
+                />
+                <button onClick={joinRoom} disabled={!user || !db || !joinInput} className={`w-full sm:w-auto p-4 sm:px-6 border border-current hover:bg-current hover:text-white dark:hover:text-black transition-colors font-bold uppercase ${(!user || !db || !joinInput) ? 'opacity-50 cursor-not-allowed' : ''}`}>Join</button>
+            </div>
+          </div>
+        )}
+
+        {view !== 'menu' && (
+          <div className="w-full max-w-lg flex flex-col gap-4">
+             <div className="flex flex-col sm:flex-row justify-between items-start sm:items-end border-b border-current pb-2 px-1 gap-2">
+                 <div className="text-sm font-mono uppercase w-full flex justify-between sm:block">
+                     <div>White: {wLocked ? 'Locked' : 'Thinking'}</div>
+                     <div>Black: {bLocked ? 'Locked' : 'Thinking'}</div>
+                 </div>
+                 <div className="text-xl font-bold tracking-wider uppercase whitespace-nowrap">Turn {turn}</div>
+             </div>
+
+             <div className={`w-full aspect-square border ${theme === 'dark' ? 'border-[#2A2A2A]' : 'border-[#D5CEC0]'} grid grid-rows-5 relative`}>
+                {view === 'local' && showInterstitial && gameStatus === 'playing' && (
+                    <div className={`absolute inset-0 z-10 flex flex-col items-center justify-center ${theme === 'dark' ? 'bg-[#121212]' : 'bg-[#F3EFE6]'}`}>
+                        <h3 className="text-xl sm:text-2xl font-bold uppercase tracking-widest mb-6">
+                            Pass to {activeLocalPlayer === 'w' ? 'White' : 'Black'}
+                        </h3>
+                        <button onClick={() => setShowInterstitial(false)} className="px-8 py-4 border border-current hover:bg-current hover:text-white dark:hover:text-black transition-colors uppercase font-bold tracking-wider">
+                            Ready
+                        </button>
+                    </div>
+                )}
+
+                {displayRows.map((y) => (
+                    <div key={y} className="grid grid-cols-5 h-full">
+                        {displayCols.map((x) => {
+                            const piece = board[y][x];
+                            const isDark = (x + y) % 2 === 1;
+                            let bgClass = isDark 
+                                ? (theme === 'dark' ? 'bg-[#1E1E1E]' : 'bg-[#D5CEC0]') 
+                                : (theme === 'dark' ? 'bg-[#2A2A2A]' : 'bg-[#EAE4D7]');
+                            
+                            const isSelected = selectedSquare?.x === x && selectedSquare?.y === y;
+                            const isLegal = legalMoves.some(m => m.x === x && m.y === y);
+                            
+                            const myMove = (view === 'local' && activeLocalPlayer === 'w') || (view === 'online' && playerColor === 'w') ? wMove : 
+                                           (view === 'local' && activeLocalPlayer === 'b') || (view === 'online' && playerColor === 'b') ? bMove : null;
+                            const isPendingDest = myMove && myMove.toX === x && myMove.toY === y;
+                            const isPendingSource = myMove && myMove.fromX === x && myMove.fromY === y;
+
+                            if (isSelected) bgClass = theme === 'dark' ? 'bg-[#404040]' : 'bg-[#C4BFAF]';
+                            
+                            return (
+                                <div 
+                                    key={x} 
+                                    onClick={() => handleSquareClick(x, y)}
+                                    className={`relative flex items-center justify-center cursor-pointer transition-colors duration-150 touch-manipulation ${bgClass}`}
+                                >
+                                    {isLegal && <div className={`absolute w-1/4 h-1/4 rounded-none ${takeSwitchEnabled ? 'bg-red-500' : 'bg-current'} opacity-60 pointer-events-none z-10`}></div>}
+                                    {isPendingDest && <div className={`absolute inset-1 border-2 border-dashed ${myMove.ts ? 'border-red-500' : 'border-current'} opacity-40 pointer-events-none z-10`}></div>}
+                                    {piece && (
+                                        <div className={`w-3/4 h-3/4 transition-transform duration-300 ${isPendingSource ? 'opacity-30' : 'opacity-100'} z-0`}>
+                                            <PieceIcon piece={piece} theme={theme} />
+                                        </div>
+                                    )}
+                                </div>
+                            );
+                        })}
+                    </div>
+                ))}
+             </div>
+
+             <div className="flex flex-col sm:flex-row justify-between items-stretch sm:items-center mt-2 gap-4">
+                 {view === 'online' && (
+                     <div className="flex justify-center items-center gap-3 font-mono text-sm border border-current p-3">
+                         <span>ROOM: {roomCode}</span>
+                         <Copy size={18} className="cursor-pointer hover:opacity-70 p-1" onClick={() => navigator.clipboard.writeText(roomCode)} />
+                     </div>
+                 )}
+                 {view === 'local' && <div className="hidden sm:block" />} {/* Spacer for local mode */}
+
+                 <div className="flex flex-col sm:flex-row justify-end gap-2">
+                     <button onClick={() => setView('menu')} className="p-4 sm:p-3 border border-current hover:opacity-70 uppercase text-sm font-bold tracking-wider w-full sm:w-auto">
+                         Quit
+                     </button>
+                     
+                     {gameStatus === 'playing' && (
+                        <div className="flex flex-1 border border-current">
+                             <button 
+                                onClick={() => setTakeSwitchEnabled(!takeSwitchEnabled)}
+                                className={`p-4 sm:p-3 flex-1 sm:flex-none uppercase text-sm font-bold tracking-wider flex items-center justify-center gap-2 transition-colors
+                                ${takeSwitchEnabled ? 'bg-red-600 text-white' : (theme === 'dark' ? 'bg-[#1E1E1E] text-[#EDEAE2]' : 'bg-[#EAE4D7] text-[#1C1C1C]')}`}
+                             >
+                                 <Power size={18} /> Take Switch
+                             </button>
+
+                             {( (view === 'local' && ((activeLocalPlayer==='w' && wMove) || (activeLocalPlayer==='b' && bMove))) || 
+                                (view === 'online' && ((playerColor==='w' && wMove && !wLocked) || (playerColor==='b' && bMove && !bLocked))) ) && (
+                                 <button onClick={lockInMove} className={`p-4 sm:p-3 flex-1 sm:flex-none hover:opacity-80 transition-opacity uppercase text-sm font-bold tracking-wider border-l border-current ${theme === 'dark' ? 'bg-[#EDEAE2] text-[#121212]' : 'bg-[#1C1C1C] text-[#F3EFE6]'}`}>
+                                     Confirm
+                                 </button>
+                             )}
+                        </div>
+                     )}
+                 </div>
+             </div>
+
+             {gameStatus !== 'playing' && (
+                 <div className={`mt-4 p-6 sm:p-8 border text-center ${theme === 'dark' ? 'border-[#2A2A2A] bg-[#1E1E1E]' : 'border-[#D5CEC0] bg-[#EAE4D7]'}`}>
+                     <h2 className="text-2xl sm:text-3xl font-bold uppercase tracking-widest mb-6">
+                         {gameStatus === 'draw' ? 'Draw!' : gameStatus === 'w_win' ? 'White Wins!' : 'Black Wins!'}
+                     </h2>
+                     <button onClick={view === 'local' ? startLocal : () => setView('menu')} className="w-full sm:w-auto p-4 px-8 border border-current hover:bg-current hover:text-white dark:hover:text-black transition-colors uppercase font-bold tracking-wider">
+                         Play Again
+                     </button>
+                 </div>
+             )}
+          </div>
+        )}
+      </main>
+
+      {rulesOpen && (
+        <div className={`fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 touch-none`}>
+            <div className={`w-full max-w-2xl max-h-[85vh] overflow-y-auto p-6 sm:p-8 border ${theme === 'dark' ? 'bg-[#121212] border-[#2A2A2A]' : 'bg-[#F3EFE6] border-[#D5CEC0]'} relative overscroll-contain`}>
+                <button onClick={() => setRulesOpen(false)} className="absolute top-2 right-2 sm:top-4 sm:right-4 p-4 hover:opacity-70">
+                    <X size={24} />
+                </button>
+                <h2 className="text-xl sm:text-2xl font-bold uppercase mb-6 border-b border-current pb-2 pr-8">Rules & Resolution</h2>
+                <div className="space-y-4 text-sm sm:text-base leading-relaxed opacity-90">
+                    <p><strong>Simultaneous Movement:</strong> Both players select their move blindly. When both lock in, moves resolve simultaneously based on the board state at the start of the turn.</p>
+                    <p><strong><span className="text-red-500 font-bold">NEW - Take Switch:</span></strong> Turning this on expands your piece's movement options to allow targeting ANY square in its geometry. <em>However</em>, the move will ONLY execute if the opponent moves a piece to that exact same destination square this turn. If the opponent targets a different square (even if an enemy piece is already there), your move aborts and your piece stays put.</p>
+                    <p><strong>Assassin Rule:</strong> If a collision occurs and you used the Take Switch while your opponent didn't, your piece instantly destroys theirs regardless of standard piece value hierarchy (e.g., Pawn kills Queen). If both or neither used it, standard rank rules apply.</p>
+                    <p><strong>Dodging:</strong> If you attack a square occupied by an enemy, but they move away simultaneously (without you using the Take Switch), your piece simply moves to that square without capturing.</p>
+                    <p><strong>Collisions & Swaps:</strong> If pieces land on the same square, or swap positions, the higher value piece wins. Equal values destroy each other.</p>
+                    <p className="p-4 border border-current font-mono text-center my-4">
+                        KING (6) &gt; QUEEN (5) &gt; ROOK (4) &gt; BISHOP/KNIGHT (3) &gt; PAWN (1)
+                    </p>
+                </div>
+            </div>
+        </div>
+      )}
+    </div>
+  );
+}
