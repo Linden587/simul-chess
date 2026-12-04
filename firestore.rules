@@ -1,0 +1,65 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /artifacts/{appId}/public/data/rooms/{roomCode} {
+      function signedIn() {
+        return request.auth != null;
+      }
+
+      allow create: if signedIn()
+        && request.resource.data.host == request.auth.uid
+        && request.resource.data.guest == null
+        && request.resource.data.status == 'playing'
+        && request.resource.data.turn == 1
+        && request.resource.data.keys().hasAll([
+          'host', 'guest', 'board', 'wMove', 'bMove',
+          'wLocked', 'bLocked', 'status', 'turn'
+        ]);
+
+      // A signed-in player may read their room. A room with no guest can be
+      // read by code so another signed-in player can join it.
+      allow get: if signedIn() && (
+        resource.data.host == request.auth.uid
+        || resource.data.guest == request.auth.uid
+        || resource.data.guest == null
+      );
+      allow list: if false;
+
+      // Joining an unoccupied room changes only the guest field.
+      allow update: if signedIn() && (
+        (
+          resource.data.guest == null
+          && request.resource.data.guest == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['guest'])
+        )
+        // The host (White) may submit only the White move and lock.
+        || (
+          resource.data.host == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['wMove', 'wLocked'])
+          && request.resource.data.wLocked == true
+        )
+        // The guest (Black) may submit only the Black move and lock.
+        || (
+          resource.data.guest == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['bMove', 'bLocked'])
+          && request.resource.data.bLocked == true
+        )
+        // Once both players have locked, the host resolves the shared turn.
+        || (
+          resource.data.host == request.auth.uid
+          && resource.data.wLocked == true
+          && resource.data.bLocked == true
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'board', 'wMove', 'bMove', 'wLocked', 'bLocked', 'status', 'turn'
+          ])
+          && request.resource.data.turn == resource.data.turn + 1
+          && request.resource.data.wLocked == false
+          && request.resource.data.bLocked == false
+        )
+      );
+
+      allow delete: if false;
+    }
+  }
+}
