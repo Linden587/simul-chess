@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { initializeApp } from 'firebase/app';
 import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
-import { getFirestore, doc, setDoc, onSnapshot, updateDoc, getDoc } from 'firebase/firestore';
+import { getFirestore, doc, setDoc, onSnapshot, updateDoc, getDoc, runTransaction } from 'firebase/firestore';
 import { Info, Moon, Sun, MonitorSmartphone, Globe, Copy, X, Power } from 'lucide-react';
 
 // --- Firebase Initialization ---
@@ -261,6 +261,7 @@ export default function App() {
   const [roomCode, setRoomCode] = useState('');
   const [playerColor, setPlayerColor] = useState(null); 
   const [joinInput, setJoinInput] = useState('');
+  const [onlineError, setOnlineError] = useState('');
 
   useEffect(() => {
     if (!auth) return;
@@ -280,33 +281,66 @@ export default function App() {
 
   useEffect(() => {
     if (view !== 'online' || !roomCode || !user || !db) return;
+
     const roomRef = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', roomCode);
     const unsub = onSnapshot(roomRef, (docSnap) => {
-      if (docSnap.exists()) {
-        const data = docSnap.data();
+      if (!docSnap.exists()) {
+        setOnlineError('This room no longer exists.');
+        return;
+      }
+
+      const data = docSnap.data();
+      try {
         setBoard(JSON.parse(data.board));
-        setWLocked(data.wLocked);
-        setBLocked(data.bLocked);
+        setWLocked(Boolean(data.wLocked));
+        setBLocked(Boolean(data.bLocked));
         setWMove(data.wMove ?? null);
         setBMove(data.bMove ?? null);
         setGameStatus(data.status);
         setTurn(data.turn);
-        
-        if (data.wLocked && data.bLocked && playerColor === 'w') {
-            const { newBoard, status } = resolveTurn(JSON.parse(data.board), data.wMove, data.bMove);
-            setTimeout(() => {
-                updateDoc(roomRef, {
-                    board: JSON.stringify(newBoard),
-                    wMove: null, bMove: null,
-                    wLocked: false, bLocked: false,
-                    status: status, turn: data.turn + 1
-                });
-            }, 1000); 
-        }
+        setOnlineError('');
+      } catch (error) {
+        console.error('Invalid room data:', error);
+        setOnlineError('The room data could not be read. Try leaving and rejoining.');
+        return;
+      }
+
+      // White (the room host) resolves a completed turn. Use a Firestore
+      // transaction so two rapid snapshots cannot resolve the same turn twice.
+      if (data.wLocked && data.bLocked && playerColor === 'w' && data.status === 'playing') {
+        void runTransaction(db, async (transaction) => {
+          const latestSnap = await transaction.get(roomRef);
+          if (!latestSnap.exists()) return;
+
+          const latest = latestSnap.data();
+          // Another callback may already have resolved this turn.
+          if (!latest.wLocked || !latest.bLocked || latest.status !== 'playing') return;
+
+          const { newBoard, status } = resolveTurn(
+            JSON.parse(latest.board),
+            latest.wMove,
+            latest.bMove
+          );
+
+          transaction.update(roomRef, {
+            board: JSON.stringify(newBoard),
+            wMove: null,
+            bMove: null,
+            wLocked: false,
+            bLocked: false,
+            status,
+            turn: latest.turn + 1
+          });
+        }).catch((error) => {
+          console.error('Could not resolve multiplayer turn:', error);
+          setOnlineError(`The turn could not finish: ${error?.message || 'Unknown Firebase error'}`);
+        });
       }
     }, (error) => {
-      console.error("Error listening to room:", error);
+      console.error('Error listening to room:', error);
+      setOnlineError(`Connection problem: ${error.message}`);
     });
+
     return () => unsub();
   }, [view, roomCode, user, playerColor]);
 
@@ -335,32 +369,50 @@ export default function App() {
 
   const createRoom = async () => {
     if (!user || !db) return;
-    const code = Math.random().toString(36).substring(2, 6).toUpperCase();
-    const roomRef = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', code);
-    await setDoc(roomRef, {
+    setOnlineError('');
+    try {
+      const code = Math.random().toString(36).substring(2, 6).toUpperCase();
+      const roomRef = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', code);
+      await setDoc(roomRef, {
         host: user.uid, guest: null,
         board: JSON.stringify(INITIAL_BOARD),
         wMove: null, bMove: null,
         wLocked: false, bLocked: false,
         status: 'playing', turn: 1
-    });
-    setRoomCode(code);
-    setPlayerColor('w');
-    setTakeSwitchEnabled(false);
-    setView('online');
+      });
+      setRoomCode(code);
+      setPlayerColor('w');
+      setTakeSwitchEnabled(false);
+      setView('online');
+    } catch (error) {
+      console.error('Could not create room:', error);
+      setOnlineError(`Could not create room: ${error?.message || 'Unknown Firebase error'}`);
+    }
   };
 
   const joinRoom = async () => {
     if (!user || !db || !joinInput) return;
-    const code = joinInput.toUpperCase();
-    const roomRef = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', code);
-    const r = await getDoc(roomRef);
-    if(r.exists() && !r.data().guest) {
-        await updateDoc(roomRef, { guest: user.uid });
-        setRoomCode(code);
-        setPlayerColor('b');
-        setTakeSwitchEnabled(false);
-        setView('online');
+    setOnlineError('');
+    try {
+      const code = joinInput.trim().toUpperCase();
+      const roomRef = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', code);
+      const r = await getDoc(roomRef);
+      if (!r.exists()) {
+        setOnlineError('Room not found. Check the four-character code.');
+        return;
+      }
+      if (r.data().guest) {
+        setOnlineError('That room already has a second player. Ask the host to create a new room.');
+        return;
+      }
+      await updateDoc(roomRef, { guest: user.uid });
+      setRoomCode(code);
+      setPlayerColor('b');
+      setTakeSwitchEnabled(false);
+      setView('online');
+    } catch (error) {
+      console.error('Could not join room:', error);
+      setOnlineError(`Could not join room: ${error?.message || 'Unknown Firebase error'}`);
     }
   };
 
@@ -409,10 +461,26 @@ export default function App() {
           if (isW) { setWLocked(true); setActiveLocalPlayer('b'); setShowInterstitial(true); setTakeSwitchEnabled(false); }
           else { setBLocked(true); setTakeSwitchEnabled(false); }
       } else {
-          const roomRef = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', roomCode);
-          if (isW) await updateDoc(roomRef, { wMove, wLocked: true });
-          else await updateDoc(roomRef, { bMove, bLocked: true });
-          setTakeSwitchEnabled(false);
+          if (!db || !roomCode) {
+            setOnlineError('The room connection is missing. Return to the menu and rejoin.');
+            return;
+          }
+          try {
+            const roomRef = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', roomCode);
+            if (isW) {
+              if (!wMove) throw new Error('Choose a move before confirming.');
+              await updateDoc(roomRef, { wMove, wLocked: true });
+            } else {
+              if (!bMove) throw new Error('Choose a move before confirming.');
+              await updateDoc(roomRef, { bMove, bLocked: true });
+            }
+            setOnlineError('');
+            setTakeSwitchEnabled(false);
+          } catch (error) {
+            console.error('Could not confirm move:', error);
+            setOnlineError(`Your move could not be submitted: ${error?.message || 'Unknown Firebase error'}`);
+            return;
+          }
       }
       setSelectedSquare(null); setLegalMoves([]);
   };
@@ -440,6 +508,11 @@ export default function App() {
       </header>
 
       <main className="flex-1 flex flex-col items-center justify-center p-4 relative">
+        {onlineError && (
+          <div role="alert" className="w-full max-w-lg mb-4 border border-red-500 text-red-500 p-3 text-sm break-words">
+            {onlineError}
+          </div>
+        )}
         {view === 'menu' && (
           <div className={`w-full max-w-md p-6 sm:p-8 border ${theme === 'dark' ? 'border-[#2A2A2A] bg-[#1E1E1E]' : 'border-[#D5CEC0] bg-[#EAE4D7]'} flex flex-col gap-6 mx-auto`}>
             <h2 className="text-2xl font-bold uppercase text-center mb-2 border-b pb-4 border-current">Select Mode</h2>
