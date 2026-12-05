@@ -145,56 +145,71 @@ const findKing = (board, color) => {
   return null;
 };
 
+const pieceAttacksSquare = (board, x, y, targetX, targetY) => {
+  const pieceCode = board[y][x];
+  if (!pieceCode) return false;
+  const type = PIECES[pieceCode].type;
+  const attackingColor = PIECES[pieceCode].color;
+  const dx = targetX - x;
+  const dy = targetY - y;
+  const absX = Math.abs(dx);
+  const absY = Math.abs(dy);
+
+  if (type === 'P') {
+    const pawnDirection = attackingColor === 'w' ? -1 : 1;
+    return dy === pawnDirection && absX === 1;
+  }
+  if (type === 'N') return (absX === 1 && absY === 2) || (absX === 2 && absY === 1);
+  if (type === 'K') return Math.max(absX, absY) === 1;
+
+  const isDiagonal = absX === absY && absX > 0;
+  const isStraight = (dx === 0) !== (dy === 0);
+  const canSlide = type === 'Q'
+    ? (isDiagonal || isStraight)
+    : type === 'R'
+      ? isStraight
+      : type === 'B'
+        ? isDiagonal
+        : false;
+  if (!canSlide) return false;
+
+  const stepX = Math.sign(dx);
+  const stepY = Math.sign(dy);
+  let pathX = x + stepX;
+  let pathY = y + stepY;
+  while (pathX !== targetX || pathY !== targetY) {
+    if (board[pathY][pathX]) return false;
+    pathX += stepX;
+    pathY += stepY;
+  }
+  return true;
+};
+
+const getCheckingPieces = (board, kingColor) => {
+  const king = findKing(board, kingColor);
+  if (!king) return [];
+  const attackerColor = kingColor === 'w' ? 'b' : 'w';
+  const attackers = [];
+  for (let y = 0; y < 5; y++) {
+    for (let x = 0; x < 5; x++) {
+      const piece = board[y][x];
+      if (piece && PIECES[piece].color === attackerColor && pieceAttacksSquare(board, x, y, king.x, king.y)) {
+        attackers.push({ x, y, piece });
+      }
+    }
+  }
+  return attackers;
+};
+
 const isSquareAttacked = (board, targetX, targetY, attackingColor) => {
   for (let y = 0; y < 5; y++) {
     for (let x = 0; x < 5; x++) {
-      const pieceCode = board[y][x];
-      if (!pieceCode || PIECES[pieceCode].color !== attackingColor) continue;
-
-      const type = PIECES[pieceCode].type;
-      const dx = targetX - x;
-      const dy = targetY - y;
-      const absX = Math.abs(dx);
-      const absY = Math.abs(dy);
-
-      if (type === 'P') {
-        const pawnDirection = attackingColor === 'w' ? -1 : 1;
-        if (dy === pawnDirection && absX === 1) return true;
-        continue;
-      }
-      if (type === 'N' && ((absX === 1 && absY === 2) || (absX === 2 && absY === 1))) return true;
-      if (type === 'K' && Math.max(absX, absY) === 1) return true;
-
-      const isDiagonal = absX === absY && absX > 0;
-      const isStraight = (dx === 0) !== (dy === 0);
-      const canSlide = type === 'Q'
-        ? (isDiagonal || isStraight)
-        : type === 'R'
-          ? isStraight
-          : type === 'B'
-            ? isDiagonal
-            : false;
-      if (!canSlide) continue;
-
-      const stepX = Math.sign(dx);
-      const stepY = Math.sign(dy);
-      let pathX = x + stepX;
-      let pathY = y + stepY;
-      let blocked = false;
-      while (pathX !== targetX || pathY !== targetY) {
-        if (board[pathY][pathX]) {
-          blocked = true;
-          break;
-        }
-        pathX += stepX;
-        pathY += stepY;
-      }
-      if (!blocked) return true;
+      const piece = board[y][x];
+      if (piece && PIECES[piece].color === attackingColor && pieceAttacksSquare(board, x, y, targetX, targetY)) return true;
     }
   }
   return false;
 };
-
 const isKingInCheck = (board, color) => {
   const king = findKing(board, color);
   if (!king) return false;
@@ -238,8 +253,43 @@ const hasAnyLegalMove = (board, color) => {
   return false;
 };
 
+// Records which pieces are currently checking each king. A checking piece is
+// identified by its type/color and square; a move record confirms it did not move.
+const createCheckTracker = (board) => {
+  const recordFor = (color) => {
+    const king = findKing(board, color);
+    const attackers = getCheckingPieces(board, color);
+    return king && attackers.length ? { king, attackers } : null;
+  };
+  return { w: recordFor('w'), b: recordFor('b') };
+};
+
+const isRepeatedStationaryCheck = (previousTracker, currentTracker, color, executedMoves) => {
+  const previous = previousTracker?.[color];
+  const current = currentTracker?.[color];
+  if (!previous || !current) return false;
+  if (previous.king.x !== current.king.x || previous.king.y !== current.king.y) return false;
+
+  const actuallyMovedFrom = (x, y) => executedMoves.some(move =>
+    move.fromX === x && move.fromY === y &&
+    (move.toX !== move.fromX || move.toY !== move.fromY)
+  );
+  const kingMoved = actuallyMovedFrom(previous.king.x, previous.king.y);
+  if (kingMoved) return false;
+
+  return previous.attackers.some(oldAttacker => {
+    const attackerMoved = actuallyMovedFrom(oldAttacker.x, oldAttacker.y);
+    if (attackerMoved) return false;
+    return current.attackers.some(attacker =>
+      attacker.x === oldAttacker.x &&
+      attacker.y === oldAttacker.y &&
+      attacker.piece === oldAttacker.piece
+    );
+  });
+};
+
 // Engine
-const resolveTurn = (currentBoard, wMoveOrig, bMoveOrig) => {
+const resolveTurn = (currentBoard, wMoveOrig, bMoveOrig, previousCheckTracker = null) => {
   let nextBoard = currentBoard.map(row => [...row]);
   
   let wExecutes = true;
@@ -331,23 +381,28 @@ const resolveTurn = (currentBoard, wMoveOrig, bMoveOrig) => {
     status = 'b_win';
   } else if (!bKing) {
     status = 'w_win';
-  } else {
-    const whiteInCheck = isKingInCheck(nextBoard, 'w');
-    const blackInCheck = isKingInCheck(nextBoard, 'b');
-    const whiteHasLegalMove = hasAnyLegalMove(nextBoard, 'w');
-    const blackHasLegalMove = hasAnyLegalMove(nextBoard, 'b');
-    const whiteCheckmated = whiteInCheck && !whiteHasLegalMove;
-    const blackCheckmated = blackInCheck && !blackHasLegalMove;
-
-    if (whiteCheckmated && blackCheckmated) status = 'draw';
-    else if (whiteCheckmated) status = 'b_checkmate';
-    else if (blackCheckmated) status = 'w_checkmate';
-    // In this simultaneous-move variant, a side with no legal moves and
-    // no check cannot submit a move, so treat that position as stalemate.
-    else if (!whiteHasLegalMove || !blackHasLegalMove) status = 'draw';
   }
 
-  return { newBoard: nextBoard, status };
+  const nextCheckTracker = createCheckTracker(nextBoard);
+  if (status === 'playing') {
+    const executedMoves = [wMove, bMove].filter(Boolean);
+    const whiteRepeatedCheck = isRepeatedStationaryCheck(previousCheckTracker, nextCheckTracker, 'w', executedMoves);
+    const blackRepeatedCheck = isRepeatedStationaryCheck(previousCheckTracker, nextCheckTracker, 'b', executedMoves);
+    const whiteHasLegalMove = hasAnyLegalMove(nextBoard, 'w');
+    const blackHasLegalMove = hasAnyLegalMove(nextBoard, 'b');
+
+    // In Simul-Chess, a king gets one checked turn to attempt Risk It All.
+    // It is checkmate only when the same unmoved checker still attacks the
+    // same unmoved king after the following resolved turn.
+    if (whiteRepeatedCheck && blackRepeatedCheck) status = 'draw';
+    else if (whiteRepeatedCheck) status = 'b_checkmate';
+    else if (blackRepeatedCheck) status = 'w_checkmate';
+    // A side with no legal move and no check is stalemated.
+    else if ((!isKingInCheck(nextBoard, 'w') && !whiteHasLegalMove) ||
+             (!isKingInCheck(nextBoard, 'b') && !blackHasLegalMove)) status = 'draw';
+  }
+
+  return { newBoard: nextBoard, status, checkTracker: nextCheckTracker };
 };
 
 
@@ -365,6 +420,7 @@ export default function App() {
   
   const [gameStatus, setGameStatus] = useState('playing'); 
   const [turn, setTurn] = useState(1);
+  const [checkTracker, setCheckTracker] = useState({ w: null, b: null });
   const [activeLocalPlayer, setActiveLocalPlayer] = useState('w');
   const [showInterstitial, setShowInterstitial] = useState(false);
   const [selectedSquare, setSelectedSquare] = useState(null);
@@ -376,6 +432,7 @@ export default function App() {
   const [roomCode, setRoomCode] = useState('');
   const [playerColor, setPlayerColor] = useState(null); 
   const [joinInput, setJoinInput] = useState('');
+  const [hostColorChoice, setHostColorChoice] = useState('w');
   const [onlineError, setOnlineError] = useState('');
 
   useEffect(() => {
@@ -413,6 +470,7 @@ export default function App() {
         setBMove(data.bMove ?? null);
         setGameStatus(data.status);
         setTurn(data.turn);
+        setCheckTracker(data.checkTracker ?? { w: null, b: null });
         setOnlineError('');
       } catch (error) {
         console.error('Invalid room data:', error);
@@ -420,21 +478,22 @@ export default function App() {
         return;
       }
 
-      // White (the room host) resolves a completed turn. Use a Firestore
-      // transaction so two rapid snapshots cannot resolve the same turn twice.
-      if (data.wLocked && data.bLocked && playerColor === 'w' && data.status === 'playing') {
+      // The room host resolves completed turns, regardless of which color
+      // the host selected. A transaction prevents duplicate turn resolution.
+      if (data.wLocked && data.bLocked && data.host === user.uid && data.status === 'playing') {
         void runTransaction(db, async (transaction) => {
           const latestSnap = await transaction.get(roomRef);
           if (!latestSnap.exists()) return;
 
           const latest = latestSnap.data();
           // Another callback may already have resolved this turn.
-          if (!latest.wLocked || !latest.bLocked || latest.status !== 'playing') return;
+          if (!latest.wLocked || !latest.bLocked || latest.status !== 'playing' || latest.host !== user.uid) return;
 
-          const { newBoard, status } = resolveTurn(
+          const { newBoard, status, checkTracker: nextCheckTracker } = resolveTurn(
             JSON.parse(latest.board),
             latest.wMove,
-            latest.bMove
+            latest.bMove,
+            latest.checkTracker ?? { w: null, b: null }
           );
 
           transaction.update(roomRef, {
@@ -444,6 +503,7 @@ export default function App() {
             wLocked: false,
             bLocked: false,
             status,
+            checkTracker: nextCheckTracker,
             turn: latest.turn + 1
           });
         }).catch((error) => {
@@ -461,10 +521,11 @@ export default function App() {
 
   useEffect(() => {
     if (view === 'local' && wLocked && bLocked && gameStatus === 'playing') {
-       const { newBoard, status } = resolveTurn(board, wMove, bMove);
+       const { newBoard, status, checkTracker: nextCheckTracker } = resolveTurn(board, wMove, bMove, checkTracker);
        setTimeout(() => {
            setBoard(newBoard);
            setGameStatus(status);
+           setCheckTracker(nextCheckTracker);
            setWMove(null); setBMove(null);
            setWLocked(false); setBLocked(false);
            setTurn(t => t + 1);
@@ -473,12 +534,12 @@ export default function App() {
            setTakeSwitchEnabled(false);
        }, 500); 
     }
-  }, [wLocked, bLocked, view, board, wMove, bMove, gameStatus]);
+  }, [wLocked, bLocked, view, board, wMove, bMove, gameStatus, checkTracker]);
 
 
   const startLocal = () => {
     setBoard(INITIAL_BOARD); setWMove(null); setBMove(null); setWLocked(false); setBLocked(false);
-    setGameStatus('playing'); setTurn(1); setActiveLocalPlayer('w'); setShowInterstitial(false);
+    setGameStatus('playing'); setTurn(1); setCheckTracker({ w: null, b: null }); setActiveLocalPlayer('w'); setShowInterstitial(false);
     setSelectedSquare(null); setLegalMoves([]); setTakeSwitchEnabled(false); setView('local');
   };
 
@@ -487,16 +548,20 @@ export default function App() {
     setOnlineError('');
     try {
       const code = Math.random().toString(36).substring(2, 6).toUpperCase();
+      const assignedHostColor = hostColorChoice === 'random'
+        ? (Math.random() < 0.5 ? 'w' : 'b')
+        : hostColorChoice;
       const roomRef = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', code);
       await setDoc(roomRef, {
-        host: user.uid, guest: null,
+        host: user.uid, guest: null, hostColor: assignedHostColor,
         board: JSON.stringify(INITIAL_BOARD),
         wMove: null, bMove: null,
         wLocked: false, bLocked: false,
+        checkTracker: { w: null, b: null },
         status: 'playing', turn: 1
       });
       setRoomCode(code);
-      setPlayerColor('w');
+      setPlayerColor(assignedHostColor);
       setTakeSwitchEnabled(false);
       setView('online');
     } catch (error) {
@@ -520,15 +585,37 @@ export default function App() {
         setOnlineError('That room already has a second player. Ask the host to create a new room.');
         return;
       }
+      const hostColor = r.data().hostColor === 'b' ? 'b' : 'w';
       await updateDoc(roomRef, { guest: user.uid });
       setRoomCode(code);
-      setPlayerColor('b');
+      setPlayerColor(hostColor === 'w' ? 'b' : 'w');
       setTakeSwitchEnabled(false);
       setView('online');
     } catch (error) {
       console.error('Could not join room:', error);
       setOnlineError(`Could not join room: ${error?.message || 'Unknown Firebase error'}`);
     }
+  };
+
+  const riskItAll = () => {
+    const color = view === 'local' ? activeLocalPlayer : playerColor;
+    if (!color || gameStatus !== 'playing' || !isKingInCheck(board, color)) return;
+    const king = findKing(board, color);
+    if (!king) return;
+
+    // This is a Take Switch-style self-capture: it succeeds only if the
+    // opponent also targets the king's current square this turn. If it does,
+    // the king wins the collision; otherwise the king stays in check.
+    const selfCaptureMove = {
+      fromX: king.x, fromY: king.y,
+      toX: king.x, toY: king.y,
+      ts: true, riskItAll: true
+    };
+    if (color === 'w') setWMove(selfCaptureMove);
+    else setBMove(selfCaptureMove);
+    setSelectedSquare(null);
+    setLegalMoves([]);
+    setTakeSwitchEnabled(false);
   };
 
   const handleSquareClick = (x, y) => {
@@ -607,6 +694,10 @@ export default function App() {
   const isFlipped = (view === 'local' && activeLocalPlayer === 'b') || (view === 'online' && playerColor === 'b');
   const whiteInCheck = gameStatus === 'playing' && isKingInCheck(board, 'w');
   const blackInCheck = gameStatus === 'playing' && isKingInCheck(board, 'b');
+  const activeColor = view === 'local' ? activeLocalPlayer : playerColor;
+  const activeKingInCheck = Boolean(activeColor && (activeColor === 'w' ? whiteInCheck : blackInCheck));
+  const activeLocked = activeColor === 'w' ? wLocked : bLocked;
+  const activeMove = activeColor === 'w' ? wMove : bMove;
   const displayRows = isFlipped ? [4, 3, 2, 1, 0] : [0, 1, 2, 3, 4];
   const displayCols = isFlipped ? [4, 3, 2, 1, 0] : [0, 1, 2, 3, 4];
 
@@ -637,6 +728,30 @@ export default function App() {
                <MonitorSmartphone size={24} /> Pass & Play
             </button>
             <div className="border-t border-current my-1"></div>
+            <div className="flex flex-col gap-2">
+              <p className="text-xs font-bold uppercase tracking-wider text-center">Host plays as</p>
+              <div className="grid grid-cols-3 gap-2">
+                {[
+                  { value: 'w', label: 'White' },
+                  { value: 'b', label: 'Black' },
+                  { value: 'random', label: 'Random' }
+                ].map(option => (
+                  <button
+                    key={option.value}
+                    type="button"
+                    onClick={() => setHostColorChoice(option.value)}
+                    className={`p-3 border uppercase text-xs sm:text-sm font-bold tracking-wider transition-colors ${
+                      hostColorChoice === option.value
+                        ? (theme === 'dark' ? 'bg-[#EDEAE2] text-[#121212] border-[#EDEAE2]' : 'bg-[#1C1C1C] text-[#F3EFE6] border-[#1C1C1C]')
+                        : 'border-current hover:opacity-70'
+                    }`}
+                  >
+                    {option.label}
+                  </button>
+                ))}
+              </div>
+              <p className="text-xs opacity-60 text-center">The joining player gets the opposite color.</p>
+            </div>
             <button onClick={createRoom} disabled={!user || !db} className={`w-full flex items-center justify-center gap-3 p-4 sm:p-5 border border-current hover:bg-current hover:text-white dark:hover:text-black transition-colors uppercase font-bold tracking-wider ${(!user || !db) ? 'opacity-50 cursor-not-allowed' : ''}`}>
                <Globe size={24} /> {!db ? 'Online Setup Required' : !user ? 'Connecting...' : 'Host Online'}
             </button>
@@ -716,7 +831,7 @@ export default function App() {
              <div className="flex flex-col sm:flex-row justify-between items-stretch sm:items-center mt-2 gap-4">
                  {view === 'online' && (
                      <div className="flex justify-center items-center gap-3 font-mono text-sm border border-current p-3">
-                         <span>ROOM: {roomCode}</span>
+                         <span>ROOM: {roomCode} · YOU: {playerColor === 'w' ? 'WHITE' : 'BLACK'}</span>
                          <Copy size={18} className="cursor-pointer hover:opacity-70 p-1" onClick={() => navigator.clipboard.writeText(roomCode)} />
                      </div>
                  )}
@@ -729,6 +844,15 @@ export default function App() {
                      
                      {gameStatus === 'playing' && (
                         <div className="flex flex-1 border border-current">
+                             {activeKingInCheck && !activeLocked && (
+                               <button
+                                 onClick={riskItAll}
+                                 className={`p-4 sm:p-3 flex-1 sm:flex-none uppercase text-sm font-bold tracking-wider border-r border-current transition-colors ${activeMove?.riskItAll ? 'bg-red-600 text-white' : 'hover:bg-red-600 hover:text-white'}`}
+                                 title="Keep the king on its square and challenge the opponent to target that square this turn"
+                               >
+                                 Risk It All
+                               </button>
+                             )}
                              <button 
                                 onClick={() => setTakeSwitchEnabled(!takeSwitchEnabled)}
                                 className={`p-4 sm:p-3 flex-1 sm:flex-none uppercase text-sm font-bold tracking-wider flex items-center justify-center gap-2 transition-colors
@@ -775,7 +899,8 @@ export default function App() {
                 <div className="space-y-4 text-sm sm:text-base leading-relaxed opacity-90">
                     <p><strong>Simultaneous Movement:</strong> Both players select their move blindly. When both lock in, moves resolve simultaneously based on the board state at the start of the turn.</p>
                     <p><strong>Check:</strong> Your king may not remain in check after your own selected move. Moves that leave your king threatened are not available. If your king is in check, you must choose a legal move that gets it out of check.</p>
-                    <p><strong>Checkmate:</strong> If a king is in check and its side has no legal move to escape, the game ends in checkmate. A position with no legal moves but no check is a stalemate draw. Capturing the king directly also remains an immediate win in this game.</p>
+                    <p><strong>Checkmate:</strong> Checkmate occurs when a king remains in check for two consecutive resolved turns from the same checking piece, while that piece and the king both stay on their same squares. This gives the checked player one turn to escape or use Risk It All. A position with no legal moves but no check is a stalemate draw. Capturing the king directly also remains an immediate win.</p>
+                    <p><strong>Risk It All:</strong> When your king is in check, you may choose Risk It All instead of a normal move. Your king attempts a self-capture on its current square using the Take Switch collision rule. If the opponent moves a piece onto that exact square in the same turn, your king wins the collision and captures that piece without moving. If the opponent does not target that square, your king stays in check and the repeated-check rule may cause checkmate.</p>
                     <p><strong><span className="text-red-500 font-bold">Take Switch:</span></strong> Turning this on expands your piece's movement options to allow targeting ANY square in its geometry. <em>However</em>, the move will ONLY execute if the opponent moves a piece to that exact same destination square this turn. If the opponent targets a different square (even if an enemy piece is already there), your move aborts and your piece stays put. Take Switch moves must still leave your own king safe.</p>
                     <p><strong>Assassin Rule:</strong> If a collision occurs and you used the Take Switch while your opponent didn't, your piece instantly destroys theirs regardless of standard piece value hierarchy (e.g., Pawn kills Queen). If both or neither used it, standard rank rules apply.</p>
                     <p><strong>Dodging:</strong> If you attack a square occupied by an enemy, but they move away simultaneously (without you using the Take Switch), your piece simply moves to that square without capturing.</p>
