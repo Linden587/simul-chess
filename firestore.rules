@@ -6,56 +6,87 @@ service cloud.firestore {
       function signedIn() {
         return request.auth != null;
       }
+      function isHost() {
+        return resource.data.host == request.auth.uid;
+      }
+      function isGuest() {
+        return resource.data.guest == request.auth.uid;
+      }
+      function isPlayer() {
+        return isHost() || isGuest();
+      }
+      // The host may have chosen to play Black; the guest then plays White.
+      function hostIsBlack() {
+        return resource.data.get('hostColor', 'w') == 'b';
+      }
+      function isWhite() {
+        return hostIsBlack() ? isGuest() : isHost();
+      }
+      function isBlack() {
+        return hostIsBlack() ? isHost() : isGuest();
+      }
+      function changesOnly(keys) {
+        return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys);
+      }
 
       allow create: if signedIn()
         && request.resource.data.host == request.auth.uid
         && request.resource.data.guest == null
         && request.resource.data.status == 'playing'
         && request.resource.data.turn == 1
+        && request.resource.data.wLocked == false
+        && request.resource.data.bLocked == false
+        && request.resource.data.hostColor in ['w', 'b']
         && request.resource.data.keys().hasAll([
-          'host', 'guest', 'board', 'wMove', 'bMove',
-          'wLocked', 'bLocked', 'status', 'turn'
+          'host', 'guest', 'hostColor', 'board', 'wMove', 'bMove',
+          'wLocked', 'bLocked', 'checkTracker', 'status', 'turn'
         ]);
 
-      // A signed-in player may read their room. A room with no guest can be
-      // read by code so another signed-in player can join it.
-      allow get: if signedIn() && (
-        resource.data.host == request.auth.uid
-        || resource.data.guest == request.auth.uid
-        || resource.data.guest == null
-      );
+      // A player may read their room, including after a refresh, so they can
+      // rejoin. A room with no guest can be read by code so another signed-in
+      // player can join it.
+      allow get: if signedIn() && (isPlayer() || resource.data.guest == null);
       allow list: if false;
 
-      // Joining an unoccupied room changes only the guest field.
       allow update: if signedIn() && (
+        // Joining an unoccupied room changes only the guest field.
         (
           resource.data.guest == null
           && request.resource.data.guest == request.auth.uid
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['guest'])
+          && request.auth.uid != resource.data.host
+          && changesOnly(['guest'])
         )
-        // The host (White) may submit only the White move and lock.
+        // White submits only the White move and lock.
         || (
-          resource.data.host == request.auth.uid
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['wMove', 'wLocked'])
+          isWhite()
+          && resource.data.status == 'playing'
+          && changesOnly(['wMove', 'wLocked'])
           && request.resource.data.wLocked == true
         )
-        // The guest (Black) may submit only the Black move and lock.
+        // Black submits only the Black move and lock.
         || (
-          resource.data.guest == request.auth.uid
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['bMove', 'bLocked'])
+          isBlack()
+          && resource.data.status == 'playing'
+          && changesOnly(['bMove', 'bLocked'])
           && request.resource.data.bLocked == true
         )
-        // Once both players have locked, the host resolves the shared turn.
+        // Once both players have locked, either player may resolve the turn.
+        // The result is deterministic, and the turn counter must advance by
+        // exactly one so the same turn cannot be resolved twice.
         || (
-          resource.data.host == request.auth.uid
+          isPlayer()
+          && resource.data.status == 'playing'
           && resource.data.wLocked == true
           && resource.data.bLocked == true
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'board', 'wMove', 'bMove', 'wLocked', 'bLocked', 'status', 'turn'
+          && changesOnly([
+            'board', 'wMove', 'bMove', 'wLocked', 'bLocked',
+            'checkTracker', 'status', 'turn'
           ])
           && request.resource.data.turn == resource.data.turn + 1
           && request.resource.data.wLocked == false
           && request.resource.data.bLocked == false
+          && request.resource.data.wMove == null
+          && request.resource.data.bMove == null
         )
       );
 

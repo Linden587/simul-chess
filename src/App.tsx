@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { initializeApp } from 'firebase/app';
 import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
 import { getFirestore, doc, setDoc, onSnapshot, updateDoc, getDoc, runTransaction } from 'firebase/firestore';
@@ -18,6 +18,27 @@ try {
   console.warn("Firebase config not found or invalid.");
 }
 const appId = import.meta.env.VITE_APP_ID || (typeof __app_id !== 'undefined' ? __app_id : 'simul-chess-5x5');
+
+// --- Rejoin support ---
+// The last online room this browser was part of is remembered so a refresh or
+// an accidental Quit does not lock the player out of a game in progress.
+const SAVED_ROOM_KEY = `simul-chess:${appId}:room`;
+const loadSavedRoom = () => {
+  try {
+    const raw = localStorage.getItem(SAVED_ROOM_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed.code === 'string' && (parsed.color === 'w' || parsed.color === 'b') ? parsed : null;
+  } catch {
+    return null;
+  }
+};
+const persistSavedRoom = (room) => {
+  try {
+    if (room) localStorage.setItem(SAVED_ROOM_KEY, JSON.stringify(room));
+    else localStorage.removeItem(SAVED_ROOM_KEY);
+  } catch {}
+};
 
 // --- Game Constants & Logic ---
 const PIECES = {
@@ -434,6 +455,11 @@ export default function App() {
   const [joinInput, setJoinInput] = useState('');
   const [hostColorChoice, setHostColorChoice] = useState('w');
   const [onlineError, setOnlineError] = useState('');
+  const [roomRole, setRoomRole] = useState(null); // 'host' | 'guest'
+  const [savedRoom, setSavedRoom] = useState(loadSavedRoom);
+  const [rejoining, setRejoining] = useState(false);
+  const lastSeenTurnRef = useRef(0);
+  const autoRejoinAttemptedRef = useRef(false);
 
   useEffect(() => {
     if (!auth) return;
@@ -463,53 +489,29 @@ export default function App() {
 
       const data = docSnap.data();
       try {
+        const turnChanged = data.turn !== lastSeenTurnRef.current;
+        lastSeenTurnRef.current = data.turn;
+
         setBoard(JSON.parse(data.board));
         setWLocked(Boolean(data.wLocked));
         setBLocked(Boolean(data.bLocked));
-        setWMove(data.wMove ?? null);
-        setBMove(data.bMove ?? null);
+        // A move this player is still choosing lives only in local state. Any
+        // snapshot (for example the opponent locking) must not wipe it; only a
+        // confirmed move or a new turn replaces it.
+        setWMove(prev => (playerColor === 'w' && !data.wLocked && !turnChanged) ? prev : (data.wMove ?? null));
+        setBMove(prev => (playerColor === 'b' && !data.bLocked && !turnChanged) ? prev : (data.bMove ?? null));
+        if (turnChanged) {
+          setSelectedSquare(null);
+          setLegalMoves([]);
+        }
         setGameStatus(data.status);
         setTurn(data.turn);
         setCheckTracker(data.checkTracker ?? { w: null, b: null });
+        setRoomRole(data.host === user.uid ? 'host' : 'guest');
         setOnlineError('');
       } catch (error) {
         console.error('Invalid room data:', error);
         setOnlineError('The room data could not be read. Try leaving and rejoining.');
-        return;
-      }
-
-      // The room host resolves completed turns, regardless of which color
-      // the host selected. A transaction prevents duplicate turn resolution.
-      if (data.wLocked && data.bLocked && data.host === user.uid && data.status === 'playing') {
-        void runTransaction(db, async (transaction) => {
-          const latestSnap = await transaction.get(roomRef);
-          if (!latestSnap.exists()) return;
-
-          const latest = latestSnap.data();
-          // Another callback may already have resolved this turn.
-          if (!latest.wLocked || !latest.bLocked || latest.status !== 'playing' || latest.host !== user.uid) return;
-
-          const { newBoard, status, checkTracker: nextCheckTracker } = resolveTurn(
-            JSON.parse(latest.board),
-            latest.wMove,
-            latest.bMove,
-            latest.checkTracker ?? { w: null, b: null }
-          );
-
-          transaction.update(roomRef, {
-            board: JSON.stringify(newBoard),
-            wMove: null,
-            bMove: null,
-            wLocked: false,
-            bLocked: false,
-            status,
-            checkTracker: nextCheckTracker,
-            turn: latest.turn + 1
-          });
-        }).catch((error) => {
-          console.error('Could not resolve multiplayer turn:', error);
-          setOnlineError(`The turn could not finish: ${error?.message || 'Unknown Firebase error'}`);
-        });
       }
     }, (error) => {
       console.error('Error listening to room:', error);
@@ -518,6 +520,76 @@ export default function App() {
 
     return () => unsub();
   }, [view, roomCode, user, playerColor]);
+
+  // Resolve a completed online turn. Either player may do this: the result is
+  // deterministic, and the transaction re-checks the room so a turn is never
+  // resolved twice. The host tries first; the guest steps in after a short
+  // delay in case the host's browser is asleep or offline. Attempts repeat
+  // while the room stays locked so a single failed write cannot stall the game.
+  useEffect(() => {
+    if (view !== 'online' || !db || !roomCode || !user || !roomRole) return;
+    if (!(wLocked && bLocked && gameStatus === 'playing')) return;
+
+    const roomRef = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', roomCode);
+    let cancelled = false;
+    let timer = null;
+
+    const resolveOnce = async () => {
+      await runTransaction(db, async (transaction) => {
+        const latestSnap = await transaction.get(roomRef);
+        if (!latestSnap.exists()) return;
+        const latest = latestSnap.data();
+        // Someone else may already have resolved this turn.
+        if (!latest.wLocked || !latest.bLocked || latest.status !== 'playing') return;
+
+        const { newBoard, status, checkTracker: nextCheckTracker } = resolveTurn(
+          JSON.parse(latest.board),
+          latest.wMove,
+          latest.bMove,
+          latest.checkTracker ?? { w: null, b: null }
+        );
+
+        transaction.update(roomRef, {
+          board: JSON.stringify(newBoard),
+          wMove: null,
+          bMove: null,
+          wLocked: false,
+          bLocked: false,
+          status,
+          checkTracker: nextCheckTracker,
+          turn: latest.turn + 1
+        });
+      });
+    };
+
+    const schedule = (delay) => {
+      timer = setTimeout(async () => {
+        if (cancelled) return;
+        try {
+          await resolveOnce();
+          if (!cancelled) setOnlineError('');
+        } catch (error) {
+          console.error('Could not resolve multiplayer turn:', error);
+          if (!cancelled) {
+            const hint = error?.code === 'permission-denied'
+              ? ' The Firestore rules in firestore.rules must be published for this version of the game.'
+              : '';
+            setOnlineError(`The turn could not finish: ${error?.message || 'Unknown Firebase error'}.${hint} Retrying…`);
+          }
+        }
+        // If the room is still locked after this attempt the effect stays
+        // mounted, so keep trying at a gentle pace.
+        if (!cancelled) schedule(Math.min(delay * 2 || 3000, 15000));
+      }, delay);
+    };
+
+    schedule(roomRole === 'host' ? 0 : 1500);
+
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [view, roomCode, user, roomRole, wLocked, bLocked, gameStatus, turn]);
 
   useEffect(() => {
     if (view === 'local' && wLocked && bLocked && gameStatus === 'playing') {
@@ -560,42 +632,100 @@ export default function App() {
         checkTracker: { w: null, b: null },
         status: 'playing', turn: 1
       });
-      setRoomCode(code);
-      setPlayerColor(assignedHostColor);
-      setTakeSwitchEnabled(false);
-      setView('online');
+      enterRoom(code, assignedHostColor, 'host');
     } catch (error) {
       console.error('Could not create room:', error);
       setOnlineError(`Could not create room: ${error?.message || 'Unknown Firebase error'}`);
     }
   };
 
-  const joinRoom = async () => {
-    if (!user || !db || !joinInput) return;
+  const enterRoom = (code, color, role) => {
+    lastSeenTurnRef.current = 0;
+    setBoard(INITIAL_BOARD); setWMove(null); setBMove(null); setWLocked(false); setBLocked(false);
+    setGameStatus('playing'); setCheckTracker({ w: null, b: null });
+    setSelectedSquare(null); setLegalMoves([]); setTakeSwitchEnabled(false);
+    setRoomCode(code);
+    setPlayerColor(color);
+    setRoomRole(role);
+    const remembered = { code, color };
+    persistSavedRoom(remembered);
+    setSavedRoom(remembered);
+    setView('online');
+  };
+
+  const forgetSavedRoom = () => {
+    persistSavedRoom(null);
+    setSavedRoom(null);
+  };
+
+  const leaveRoom = () => {
+    // The room stays remembered so the player can come back from the menu.
+    setView('menu');
+  };
+
+  const finishOnlineGame = () => {
+    forgetSavedRoom();
+    setView('menu');
+  };
+
+  // Joins a room by code. If this browser is already the host or guest of
+  // that room (after a refresh or Quit) it simply re-enters with its old color.
+  // `auto` marks the silent rejoin on page load, which must never leave the
+  // player staring at an error or a finished game.
+  const openRoom = async (codeInput, { auto = false } = {}) => {
+    if (!user || !db || !codeInput) return;
     setOnlineError('');
+    setRejoining(true);
     try {
-      const code = joinInput.trim().toUpperCase();
+      const code = codeInput.trim().toUpperCase();
       const roomRef = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', code);
       const r = await getDoc(roomRef);
       if (!r.exists()) {
-        setOnlineError('Room not found. Check the four-character code.');
+        if (savedRoom?.code === code) forgetSavedRoom();
+        if (!auto) setOnlineError('Room not found. Check the four-character code.');
         return;
       }
-      if (r.data().guest) {
-        setOnlineError('That room already has a second player. Ask the host to create a new room.');
+      const data = r.data();
+      const hostColor = data.hostColor === 'b' ? 'b' : 'w';
+      const guestColor = hostColor === 'w' ? 'b' : 'w';
+
+      if (data.host === user.uid || data.guest === user.uid) {
+        if (auto && data.status !== 'playing') {
+          forgetSavedRoom();
+          return;
+        }
+        enterRoom(code, data.host === user.uid ? hostColor : guestColor, data.host === user.uid ? 'host' : 'guest');
         return;
       }
-      const hostColor = r.data().hostColor === 'b' ? 'b' : 'w';
+      if (data.guest) {
+        if (savedRoom?.code === code) forgetSavedRoom();
+        if (!auto) setOnlineError('That room already has a second player. If that was you, rejoin from the same device and browser you used before, or ask the host to create a new room.');
+        return;
+      }
       await updateDoc(roomRef, { guest: user.uid });
-      setRoomCode(code);
-      setPlayerColor(hostColor === 'w' ? 'b' : 'w');
-      setTakeSwitchEnabled(false);
-      setView('online');
+      enterRoom(code, guestColor, 'guest');
     } catch (error) {
       console.error('Could not join room:', error);
-      setOnlineError(`Could not join room: ${error?.message || 'Unknown Firebase error'}`);
+      if (!auto) {
+        const message = error?.code === 'permission-denied'
+          ? 'That room is full, or it belongs to other players.'
+          : (error?.message || 'Unknown Firebase error');
+        setOnlineError(`Could not join room: ${message}`);
+      }
+    } finally {
+      setRejoining(false);
     }
   };
+
+  const joinRoom = () => openRoom(joinInput);
+
+  // After a refresh, drop straight back into the remembered game if it is
+  // still being played.
+  useEffect(() => {
+    if (autoRejoinAttemptedRef.current || !user || !db || !savedRoom || view !== 'menu') return;
+    autoRejoinAttemptedRef.current = true;
+    void openRoom(savedRoom.code, { auto: true });
+  }, [user, savedRoom, view]);
 
   const riskItAll = () => {
     const color = view === 'local' ? activeLocalPlayer : playerColor;
@@ -756,6 +886,25 @@ export default function App() {
                <Globe size={24} /> {!db ? 'Online Setup Required' : !user ? 'Connecting...' : 'Host Online'}
             </button>
             {!db && <p className="text-xs opacity-70 text-center -mt-4">Pass &amp; Play works now. Online rooms require Firebase setup.</p>}
+            {db && user && savedRoom && (
+              <div className="flex gap-2">
+                <button
+                  onClick={() => openRoom(savedRoom.code)}
+                  disabled={rejoining}
+                  className={`flex-1 flex items-center justify-center gap-3 p-4 border border-current hover:bg-current hover:text-white dark:hover:text-black transition-colors uppercase font-bold tracking-wider ${rejoining ? 'opacity-50 cursor-not-allowed' : ''}`}
+                >
+                  {rejoining ? 'Rejoining…' : `Rejoin ${savedRoom.code} as ${savedRoom.color === 'w' ? 'White' : 'Black'}`}
+                </button>
+                <button
+                  onClick={forgetSavedRoom}
+                  title="Forget this room"
+                  aria-label="Forget this room"
+                  className="p-4 border border-current hover:opacity-70"
+                >
+                  <X size={20} />
+                </button>
+              </div>
+            )}
             <div className="flex flex-col sm:flex-row gap-2 mt-2">
                 <input 
                     type="text" placeholder="ROOM CODE" maxLength={4}
@@ -774,7 +923,12 @@ export default function App() {
                      <div className={whiteInCheck ? 'text-red-500 font-bold' : ''}>White: {wLocked ? 'Locked' : 'Thinking'}{whiteInCheck ? ' · CHECK' : ''}</div>
                      <div className={blackInCheck ? 'text-red-500 font-bold' : ''}>Black: {bLocked ? 'Locked' : 'Thinking'}{blackInCheck ? ' · CHECK' : ''}</div>
                  </div>
-                 <div className="text-xl font-bold tracking-wider uppercase whitespace-nowrap">Turn {turn}</div>
+                 <div className="text-right">
+                   <div className="text-xl font-bold tracking-wider uppercase whitespace-nowrap">Turn {turn}</div>
+                   {view === 'online' && gameStatus === 'playing' && wLocked && bLocked && (
+                     <div className="text-xs font-mono uppercase opacity-70 whitespace-nowrap">Resolving…</div>
+                   )}
+                 </div>
              </div>
 
              <div className={`w-full aspect-square border ${theme === 'dark' ? 'border-[#2A2A2A]' : 'border-[#D5CEC0]'} grid grid-rows-5 relative`}>
@@ -838,7 +992,7 @@ export default function App() {
                  {view === 'local' && <div className="hidden sm:block" />} {/* Spacer for local mode */}
 
                  <div className="flex flex-col sm:flex-row justify-end gap-2">
-                     <button onClick={() => setView('menu')} className="p-4 sm:p-3 border border-current hover:opacity-70 uppercase text-sm font-bold tracking-wider w-full sm:w-auto">
+                     <button onClick={view === 'online' ? leaveRoom : () => setView('menu')} className="p-4 sm:p-3 border border-current hover:opacity-70 uppercase text-sm font-bold tracking-wider w-full sm:w-auto">
                          Quit
                      </button>
                      
@@ -880,7 +1034,7 @@ export default function App() {
                           gameStatus === 'b_checkmate' ? 'Checkmate! Black Wins!' :
                           gameStatus === 'w_win' ? 'White Wins!' : 'Black Wins!'}
                      </h2>
-                     <button onClick={view === 'local' ? startLocal : () => setView('menu')} className="w-full sm:w-auto p-4 px-8 border border-current hover:bg-current hover:text-white dark:hover:text-black transition-colors uppercase font-bold tracking-wider">
+                     <button onClick={view === 'local' ? startLocal : finishOnlineGame} className="w-full sm:w-auto p-4 px-8 border border-current hover:bg-current hover:text-white dark:hover:text-black transition-colors uppercase font-bold tracking-wider">
                          Play Again
                      </button>
                  </div>

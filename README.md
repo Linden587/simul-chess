@@ -21,13 +21,16 @@ A Vite + React version of the uploaded Gemini `.tsx` game, prepared for static w
 
 **Host Online / Join** uses Firebase Authentication and Cloud Firestore. Those buttons remain unavailable until a Firebase web app configuration is supplied.
 
+Online games remember the last room in the browser. Refreshing the page rejoins the game automatically, and after **Quit** the menu offers a **Rejoin** button. Either player's browser can resolve a turn once both moves are locked, so the game keeps moving even if the host's phone is asleep. Players are identified by an anonymous Firebase login, so rejoining only works from the same browser on the same device.
+
 ## Enable online rooms (optional)
 
 1. Create a Firebase project and register a Web app in the Firebase console.
 2. Enable **Authentication → Sign-in method → Anonymous**.
 3. Create a **Cloud Firestore** database.
 4. Copy the web app config object into a local `.env` file based on `.env.example`, as a single-line JSON value for `VITE_FIREBASE_CONFIG`.
-5. In Firestore → Rules, paste the starter rules from `firestore.rules` and publish them. They limit room reads and writes to the host and guest, while allowing an unoccupied room to be joined by code. Review and adjust them before using the game with strangers.
+5. In Firestore → Rules, paste the rules from `firestore.rules` and publish them. They limit room reads and writes to the host and guest, while allowing an unoccupied room to be joined by code. Review and adjust them before using the game with strangers.
+   **Republish the rules every time `firestore.rules` changes.** The game writes new fields over time (for example `checkTracker`), and stale rules silently reject turn resolution, which leaves both players showing *Locked* forever.
 6. When deploying to Vercel, add the same `VITE_FIREBASE_CONFIG` and `VITE_APP_ID` values under the project's Environment Variables, then redeploy.
 
 The Firebase web configuration is visible to website visitors by design; it is not a server secret. Security depends on Authentication and Firestore Security Rules.
