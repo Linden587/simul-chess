@@ -75,8 +75,39 @@ const INITIAL_BOARD_6 = [
   ['wR', 'wN', 'wK', 'wQ', 'wB', 'wR']
 ];
 
+// Seven-file setup requested for the larger variant.
+const INITIAL_BOARD_7 = [
+  ['bR', 'bB', 'bN', 'bK', 'bQ', 'bB', 'bR'],
+  ['bP', 'bP', 'bP', 'bP', 'bP', 'bP', 'bP'],
+  [null, null, null, null, null, null, null],
+  [null, null, null, null, null, null, null],
+  [null, null, null, null, null, null, null],
+  ['wP', 'wP', 'wP', 'wP', 'wP', 'wP', 'wP'],
+  ['wR', 'wB', 'wN', 'wK', 'wQ', 'wB', 'wR']
+];
+
+// Standard chess back rank for the 8x8 variant.
+const INITIAL_BOARD_8 = [
+  ['bR', 'bN', 'bB', 'bQ', 'bK', 'bB', 'bN', 'bR'],
+  ['bP', 'bP', 'bP', 'bP', 'bP', 'bP', 'bP', 'bP'],
+  [null, null, null, null, null, null, null, null],
+  [null, null, null, null, null, null, null, null],
+  [null, null, null, null, null, null, null, null],
+  [null, null, null, null, null, null, null, null],
+  ['wP', 'wP', 'wP', 'wP', 'wP', 'wP', 'wP', 'wP'],
+  ['wR', 'wN', 'wB', 'wQ', 'wK', 'wB', 'wN', 'wR']
+];
+
+const SUPPORTED_BOARD_SIZES = [5, 6, 7, 8];
+const INITIAL_BOARDS = {
+  5: INITIAL_BOARD_5,
+  6: INITIAL_BOARD_6,
+  7: INITIAL_BOARD_7,
+  8: INITIAL_BOARD_8
+};
+
 const getInitialBoard = (size = 5) =>
-  (size === 6 ? INITIAL_BOARD_6 : INITIAL_BOARD_5).map(row => [...row]);
+  (INITIAL_BOARDS[size] || INITIAL_BOARD_5).map(row => [...row]);
 
 const PIECE_PATHS = {
   P: <g><path d="M 22.5 9 C 19.5 9 17 11.5 17 14.5 C 17 17 18.5 19 20.5 19.5 C 18 21.5 16 26 15 31 L 30 31 C 29 26 27 21.5 24.5 19.5 C 26.5 19 28 17 28 14.5 C 28 11.5 25.5 9 22.5 9 z M 14 34 L 31 34 L 31 37 L 14 37 z"/></g>,
@@ -452,6 +483,41 @@ const resolveTurn = (currentBoard, wMoveOrig, bMoveOrig, previousCheckTracker = 
   return { newBoard: nextBoard, status, checkTracker: nextCheckTracker };
 };
 
+// Work out which chosen moves actually landed on the resolved board. This
+// keeps Take Switch fizzles and losing collision pieces from being animated.
+const getResolvedMoveAnimations = (previousBoard, nextBoard, wMove, bMove) => {
+  const sameDestination = (a, b) => Boolean(a && b && a.toX === b.toX && a.toY === b.toY);
+  const wExecutes = Boolean(wMove && (!wMove.ts || sameDestination(wMove, bMove)));
+  const bExecutes = Boolean(bMove && (!bMove.ts || sameDestination(bMove, wMove)));
+  const animations = [];
+
+  [
+    { move: wMove, executes: wExecutes },
+    { move: bMove, executes: bExecutes }
+  ].forEach(({ move, executes }) => {
+    if (!move || !executes || (move.fromX === move.toX && move.fromY === move.toY)) return;
+    const piece = previousBoard?.[move.fromY]?.[move.fromX];
+    if (!piece) return;
+
+    let landingPiece = piece;
+    if (piece === 'wP' && move.toY === 0) landingPiece = 'wQ';
+    if (piece === 'bP' && move.toY === nextBoard.length - 1) landingPiece = 'bQ';
+
+    // Only animate a piece if it is the piece that survived at the destination.
+    if (nextBoard?.[move.toY]?.[move.toX] !== landingPiece) return;
+    animations.push({
+      piece,
+      landingPiece,
+      fromX: move.fromX,
+      fromY: move.fromY,
+      toX: move.toX,
+      toY: move.toY
+    });
+  });
+
+  return animations;
+};
+
 
 export default function App() {
   const [theme, setTheme] = useState('dark');
@@ -461,6 +527,7 @@ export default function App() {
   
   const [board, setBoard] = useState(() => getInitialBoard(5));
   const [boardSizeChoice, setBoardSizeChoice] = useState(5);
+  const [moveAnimation, setMoveAnimation] = useState(null);
   const [wMove, setWMove] = useState(null);
   const [bMove, setBMove] = useState(null);
   const [wLocked, setWLocked] = useState(false);
@@ -489,6 +556,9 @@ export default function App() {
   const [inviteCopied, setInviteCopied] = useState(false);
   const [inviteRoomCode] = useState(() => new URLSearchParams(window.location.search).get('room') || '');
   const lastSeenTurnRef = useRef(0);
+  const lastOnlineBoardRef = useRef(null);
+  const lastOnlineMovesRef = useRef({ wMove: null, bMove: null });
+  const moveAnimationIdRef = useRef(0);
   const autoRejoinAttemptedRef = useRef(false);
   const inviteAttemptedRef = useRef(false);
 
@@ -508,6 +578,35 @@ export default function App() {
     return () => unsub();
   }, []);
 
+  // Start the 500ms piece glide after the starting position has been painted.
+  // In pass-and-play, wait until the hand-off screen is dismissed so the next
+  // player does not see the move before pressing Ready.
+  useEffect(() => {
+    if (!moveAnimation || (view === 'local' && showInterstitial)) return;
+
+    const animationId = moveAnimation.id;
+    let firstFrame = null;
+    let secondFrame = null;
+    const timer = window.setTimeout(() => {
+      setMoveAnimation(current => current?.id === animationId ? null : current);
+    }, 560);
+
+    firstFrame = window.requestAnimationFrame(() => {
+      secondFrame = window.requestAnimationFrame(() => {
+        setMoveAnimation(current => current?.id === animationId
+          ? { ...current, started: true }
+          : current
+        );
+      });
+    });
+
+    return () => {
+      if (firstFrame !== null) window.cancelAnimationFrame(firstFrame);
+      if (secondFrame !== null) window.cancelAnimationFrame(secondFrame);
+      window.clearTimeout(timer);
+    };
+  }, [moveAnimation?.id, view, showInterstitial]);
+
   useEffect(() => {
     if (view !== 'online' || !roomCode || !user || !db) return;
 
@@ -520,12 +619,31 @@ export default function App() {
 
       const data = docSnap.data();
       try {
-        const turnChanged = data.turn !== lastSeenTurnRef.current;
+        const previousTurn = lastSeenTurnRef.current;
+        const turnChanged = data.turn !== previousTurn;
         lastSeenTurnRef.current = data.turn;
 
         const liveBoard = JSON.parse(data.board);
+        if (turnChanged && previousTurn > 0 && lastOnlineBoardRef.current) {
+          const animations = getResolvedMoveAnimations(
+            lastOnlineBoardRef.current,
+            liveBoard,
+            lastOnlineMovesRef.current.wMove,
+            lastOnlineMovesRef.current.bMove
+          );
+          if (animations.length) {
+            setMoveAnimation({ id: ++moveAnimationIdRef.current, moves: animations, started: false });
+          }
+          lastOnlineMovesRef.current = { wMove: null, bMove: null };
+        } else if (data.wMove || data.bMove) {
+          lastOnlineMovesRef.current = {
+            wMove: data.wMove ?? lastOnlineMovesRef.current.wMove,
+            bMove: data.bMove ?? lastOnlineMovesRef.current.bMove
+          };
+        }
+        lastOnlineBoardRef.current = liveBoard;
         setBoard(liveBoard);
-        setBoardSizeChoice(liveBoard.length === 6 ? 6 : 5);
+        setBoardSizeChoice(SUPPORTED_BOARD_SIZES.includes(liveBoard.length) ? liveBoard.length : 5);
         setGuestJoined(Boolean(data.guest));
         setWLocked(Boolean(data.wLocked));
         setBLocked(Boolean(data.bLocked));
@@ -628,7 +746,11 @@ export default function App() {
   useEffect(() => {
     if (view === 'local' && wLocked && bLocked && gameStatus === 'playing') {
        const { newBoard, status, checkTracker: nextCheckTracker } = resolveTurn(board, wMove, bMove, checkTracker);
-       setTimeout(() => {
+       const timer = window.setTimeout(() => {
+           const animations = getResolvedMoveAnimations(board, newBoard, wMove, bMove);
+           if (animations.length) {
+             setMoveAnimation({ id: ++moveAnimationIdRef.current, moves: animations, started: false });
+           }
            setBoard(newBoard);
            setGameStatus(status);
            setCheckTracker(nextCheckTracker);
@@ -636,15 +758,17 @@ export default function App() {
            setWLocked(false); setBLocked(false);
            setTurn(t => t + 1);
            setActiveLocalPlayer('w');
-           setShowInterstitial(true);
+           setShowInterstitial(status === 'playing');
            setTakeSwitchEnabled(false);
-       }, 500); 
+       }, 100);
+       return () => window.clearTimeout(timer);
     }
   }, [wLocked, bLocked, view, board, wMove, bMove, gameStatus, checkTracker]);
 
 
   const startLocal = () => {
     setBoard(getInitialBoard(boardSizeChoice)); setWMove(null); setBMove(null); setWLocked(false); setBLocked(false);
+    setMoveAnimation(null);
     setGameStatus('playing'); setTurn(1); setCheckTracker({ w: null, b: null }); setActiveLocalPlayer('w'); setShowInterstitial(false);
     setSelectedSquare(null); setLegalMoves([]); setTakeSwitchEnabled(false); setView('local');
   };
@@ -676,9 +800,14 @@ export default function App() {
 
   const enterRoom = (code, color, role, roomBoard = getInitialBoard(boardSizeChoice)) => {
     lastSeenTurnRef.current = 0;
-    const normalizedBoard = Array.isArray(roomBoard) && (roomBoard.length === 5 || roomBoard.length === 6)
+    const normalizedBoard = Array.isArray(roomBoard)
+      && SUPPORTED_BOARD_SIZES.includes(roomBoard.length)
+      && roomBoard.every(row => Array.isArray(row) && row.length === roomBoard.length)
       ? roomBoard.map(row => [...row])
       : getInitialBoard(5);
+    lastOnlineBoardRef.current = normalizedBoard;
+    lastOnlineMovesRef.current = { wMove: null, bMove: null };
+    setMoveAnimation(null);
     setBoard(normalizedBoard);
     setBoardSizeChoice(normalizedBoard.length);
     setGuestJoined(false);
@@ -727,7 +856,7 @@ export default function App() {
         return;
       }
       const data = r.data();
-      const roomBoard = data.board ? JSON.parse(data.board) : getInitialBoard(data.boardSize === 6 ? 6 : 5);
+      const roomBoard = data.board ? JSON.parse(data.board) : getInitialBoard(data.boardSize);
       const hostColor = data.hostColor === 'b' ? 'b' : 'w';
       const guestColor = hostColor === 'w' ? 'b' : 'w';
 
@@ -883,6 +1012,21 @@ export default function App() {
   const boardCoordinates = Array.from({ length: board.length }, (_, index) => index);
   const displayRows = isFlipped ? [...boardCoordinates].reverse() : boardCoordinates;
   const displayCols = isFlipped ? [...boardCoordinates].reverse() : boardCoordinates;
+  const winningColor = ['w_win', 'w_checkmate'].includes(gameStatus)
+    ? 'w'
+    : ['b_win', 'b_checkmate'].includes(gameStatus)
+      ? 'b'
+      : null;
+  const gameResultMessage = gameStatus === 'draw'
+    ? 'DRAW'
+    : view === 'online' && playerColor && winningColor
+      ? (playerColor === winningColor ? 'YOU WIN' : 'YOU LOSE')
+      : `${winningColor === 'w' ? 'WHITE' : 'BLACK'} WINS`;
+  const gameResultDetail = gameStatus.includes('checkmate')
+    ? 'CHECKMATE'
+    : gameStatus === 'draw'
+      ? 'THE GAME IS A DRAW'
+      : 'KING CAPTURED';
 
   return (
     <div className={`min-h-screen w-full flex flex-col font-sans transition-colors duration-300 touch-manipulation ${themeClasses}`}>
@@ -910,7 +1054,7 @@ export default function App() {
             <div className="flex flex-col gap-2">
               <p className="text-xs font-bold uppercase tracking-wider text-center">Board size</p>
               <div className="grid grid-cols-2 gap-2">
-                {[5, 6].map(size => (
+                {SUPPORTED_BOARD_SIZES.map(size => (
                   <button
                     key={size}
                     type="button"
@@ -922,7 +1066,7 @@ export default function App() {
                         : 'border-current hover:opacity-70'
                     }`}
                   >
-                    {size} × {size} {size === 5 ? 'Classic' : 'Expanded'}
+                    {size} × {size}
                   </button>
                 ))}
               </div>
@@ -1048,7 +1192,9 @@ export default function App() {
                                     {isLegal && <div className={`absolute w-1/4 h-1/4 rounded-none ${takeSwitchEnabled ? 'bg-red-500' : 'bg-current'} opacity-60 pointer-events-none z-10`}></div>}
                                     {isPendingDest && <div className={`absolute inset-1 border-2 border-dashed ${myMove.ts ? 'border-red-500' : 'border-current'} opacity-40 pointer-events-none z-10`}></div>}
                                     {piece && (
-                                        <div className={`w-3/4 h-3/4 transition-transform duration-300 ${isPendingSource ? 'opacity-30' : 'opacity-100'} z-0`}>
+                                        <div className={`w-3/4 h-3/4 transition-opacity duration-150 ${isPendingSource ? 'opacity-30' : 'opacity-100'} z-0`} style={{
+                                          opacity: moveAnimation?.moves.some(move => move.toX === x && move.toY === y && move.landingPiece === piece) ? 0 : undefined
+                                        }}>
                                             <PieceIcon piece={piece} theme={theme} />
                                         </div>
                                     )}
@@ -1057,6 +1203,46 @@ export default function App() {
                         })}
                     </div>
                 ))}
+                {moveAnimation?.moves.map((move, index) => {
+                  const visualFromX = isFlipped ? board.length - 1 - move.fromX : move.fromX;
+                  const visualFromY = isFlipped ? board.length - 1 - move.fromY : move.fromY;
+                  const visualToX = isFlipped ? board.length - 1 - move.toX : move.toX;
+                  const visualToY = isFlipped ? board.length - 1 - move.toY : move.toY;
+                  const cellPercent = 100 / board.length;
+                  const insetPercent = cellPercent * 0.125;
+                  return (
+                    <div
+                      key={`${moveAnimation.id}-${index}`}
+                      className="absolute pointer-events-none z-0"
+                      style={{
+                        left: `${(moveAnimation.started ? visualToX : visualFromX) * cellPercent + insetPercent}%`,
+                        top: `${(moveAnimation.started ? visualToY : visualFromY) * cellPercent + insetPercent}%`,
+                        width: `${cellPercent * 0.75}%`,
+                        height: `${cellPercent * 0.75}%`,
+                        transition: moveAnimation.started
+                          ? 'left 500ms cubic-bezier(0.22, 1, 0.36, 1), top 500ms cubic-bezier(0.22, 1, 0.36, 1)'
+                          : 'none'
+                      }}
+                    >
+                      <PieceIcon piece={move.piece} theme={theme} />
+                    </div>
+                  );
+                })}
+                {gameStatus !== 'playing' && (
+                  <div className="absolute inset-0 z-30 flex items-center justify-center bg-black/75 backdrop-blur-[2px] p-4">
+                    <div className={`w-full max-w-xs border p-5 sm:p-7 text-center shadow-2xl ${theme === 'dark' ? 'bg-[#1E1E1E] border-[#EDEAE2] text-[#EDEAE2]' : 'bg-[#F3EFE6] border-[#1C1C1C] text-[#1C1C1C]'}`}>
+                      <p className="text-xs sm:text-sm font-mono font-bold tracking-[0.25em] opacity-70 mb-3">GAME OVER</p>
+                      <h2 className="text-2xl sm:text-3xl font-black uppercase tracking-widest mb-3">{gameResultMessage}</h2>
+                      <p className="text-xs sm:text-sm font-mono tracking-wider opacity-70 mb-6">{gameResultDetail}</p>
+                      <button
+                        onClick={view === 'local' ? startLocal : finishOnlineGame}
+                        className="w-full p-3 sm:p-4 border border-current hover:bg-current hover:text-white dark:hover:text-black transition-colors uppercase font-bold tracking-wider"
+                      >
+                        {view === 'local' ? 'Play Again' : 'Back to Menu'}
+                      </button>
+                    </div>
+                  </div>
+                )}
              </div>
 
              <div className="flex flex-col sm:flex-row justify-between items-stretch sm:items-center mt-2 gap-4">
@@ -1111,19 +1297,6 @@ export default function App() {
                  </div>
              </div>
 
-             {gameStatus !== 'playing' && (
-                 <div className={`mt-4 p-6 sm:p-8 border text-center ${theme === 'dark' ? 'border-[#2A2A2A] bg-[#1E1E1E]' : 'border-[#D5CEC0] bg-[#EAE4D7]'}`}>
-                     <h2 className="text-2xl sm:text-3xl font-bold uppercase tracking-widest mb-6">
-                         {gameStatus === 'draw' ? 'Draw!' :
-                          gameStatus === 'w_checkmate' ? 'Checkmate! White Wins!' :
-                          gameStatus === 'b_checkmate' ? 'Checkmate! Black Wins!' :
-                          gameStatus === 'w_win' ? 'White Wins!' : 'Black Wins!'}
-                     </h2>
-                     <button onClick={view === 'local' ? startLocal : finishOnlineGame} className="w-full sm:w-auto p-4 px-8 border border-current hover:bg-current hover:text-white dark:hover:text-black transition-colors uppercase font-bold tracking-wider">
-                         Play Again
-                     </button>
-                 </div>
-             )}
           </div>
         )}
       </main>
