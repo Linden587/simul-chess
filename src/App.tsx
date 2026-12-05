@@ -109,6 +109,10 @@ const INITIAL_BOARDS = {
 const getInitialBoard = (size = 5) =>
   (INITIAL_BOARDS[size] || INITIAL_BOARD_5).map(row => [...row]);
 
+// En-passant opportunities last for one resolved turn. Each entry records
+// the pawn that moved two squares and the empty square it passed over.
+const createEmptyEnPassantTargets = () => ({ w: null, b: null });
+
 const PIECE_PATHS = {
   P: <g><path d="M 22.5 9 C 19.5 9 17 11.5 17 14.5 C 17 17 18.5 19 20.5 19.5 C 18 21.5 16 26 15 31 L 30 31 C 29 26 27 21.5 24.5 19.5 C 26.5 19 28 17 28 14.5 C 28 11.5 25.5 9 22.5 9 z M 14 34 L 31 34 L 31 37 L 14 37 z"/></g>,
   N: <g><path d="M 22,10 C 32.5,11 38.5,18 38,39 L 15,39 C 15,30 25,32.5 23,18"/><path d="M 24,18 C 24.38,20.91 18.45,25.37 16,27 C 13,29 13.18,31.34 11,31 C 9.958,30.06 12.41,27.96 11,28 C 10,28 11.19,29.23 10,30 C 9,30 5.997,31 6,26 C 6,24 12,14 12,14 C 12,14 13.89,12.1 14,10.5 C 13.27,9.506 13.5,8.5 13.5,7.5 C 14.5,6.5 16.5,10 16.5,10 L 18.5,10 C 18.5,10 19.28,8.008 21,7 C 22,7 22,10 22,10" /></g>,
@@ -147,7 +151,7 @@ const PieceIcon = ({ piece, theme }) => {
 };
 
 // Movement Validation considering Take Switch
-const getPseudoLegalMoves = (board, x, y, color, takeSwitchActive) => {
+const getPseudoLegalMoves = (board, x, y, color, takeSwitchActive, enPassantTargets = null) => {
   const pieceStr = board[y][x];
   if (!pieceStr || PIECES[pieceStr].color !== color) return [];
   const piece = PIECES[pieceStr];
@@ -176,16 +180,49 @@ const getPseudoLegalMoves = (board, x, y, color, takeSwitchActive) => {
 
   if (piece.type === 'P') {
     const dir = color === 'w' ? -1 : 1;
+    const startingRank = color === 'w' ? board.length - 2 : 1;
+    const opponentColor = color === 'w' ? 'b' : 'w';
+    const enPassant = enPassantTargets?.[opponentColor];
+
     if (y + dir >= 0 && y + dir < board.length) {
-      if (!takeSwitchActive && !board[y + dir][x]) moves.push({ x, y: y + dir });
-      if (x - 1 >= 0) {
-        const t = board[y + dir][x - 1];
-        if (takeSwitchActive || (t && PIECES[t].color !== color)) moves.push({ x: x - 1, y: y + dir });
+      if (!takeSwitchActive && !board[y + dir][x]) {
+        moves.push({ x, y: y + dir });
+
+        // The larger variants use the standard two-square first pawn move.
+        // Pawns cannot move backward, so being on the starting rank means
+        // the pawn has not moved yet.
+        const twoStepY = y + (2 * dir);
+        if (board.length >= 6 && y === startingRank &&
+            twoStepY >= 0 && twoStepY < board.length && !board[twoStepY][x]) {
+          moves.push({ x, y: twoStepY });
+        }
       }
-      if (x + 1 < board[0].length) {
-        const t = board[y + dir][x + 1];
-        if (takeSwitchActive || (t && PIECES[t].color !== color)) moves.push({ x: x + 1, y: y + dir });
-      }
+
+      [-1, 1].forEach(dx => {
+        const targetX = x + dx;
+        if (targetX < 0 || targetX >= board[0].length) return;
+        const targetY = y + dir;
+        const targetPiece = board[targetY][targetX];
+        const canEnPassant = Boolean(
+          board.length >= 6 && enPassant &&
+          enPassant.pawnX === targetX && enPassant.pawnY === y &&
+          enPassant.targetX === targetX && enPassant.targetY === targetY &&
+          board[enPassant.pawnY]?.[enPassant.pawnX] === `${opponentColor}P` &&
+          !targetPiece
+        );
+
+        if (canEnPassant) {
+          moves.push({
+            x: targetX,
+            y: targetY,
+            enPassant: true,
+            captureX: enPassant.pawnX,
+            captureY: enPassant.pawnY
+          });
+        } else if (takeSwitchActive || (targetPiece && PIECES[targetPiece].color !== color)) {
+          moves.push({ x: targetX, y: targetY });
+        }
+      });
     }
   } else if (piece.type === 'N') {
     const jumps = [[-1,-2], [1,-2], [-2,-1], [2,-1], [-2,1], [2,1], [-1,2], [1,2]];
@@ -287,28 +324,31 @@ const isKingInCheck = (board, color) => {
   return isSquareAttacked(board, king.x, king.y, color === 'w' ? 'b' : 'w');
 };
 
-const applyMoveForSafetyCheck = (board, fromX, fromY, toX, toY) => {
+const applyMoveForSafetyCheck = (board, fromX, fromY, move) => {
   const nextBoard = board.map(row => [...row]);
   const piece = nextBoard[fromY][fromX];
   if (!piece) return nextBoard;
 
   nextBoard[fromY][fromX] = null;
+  if (move.enPassant && Number.isInteger(move.captureX) && Number.isInteger(move.captureY)) {
+    nextBoard[move.captureY][move.captureX] = null;
+  }
   let movedPiece = piece;
-  if (piece === 'wP' && toY === 0) movedPiece = 'wQ';
-  if (piece === 'bP' && toY === board.length - 1) movedPiece = 'bQ';
-  nextBoard[toY][toX] = movedPiece;
+  if (piece === 'wP' && move.y === 0) movedPiece = 'wQ';
+  if (piece === 'bP' && move.y === board.length - 1) movedPiece = 'bQ';
+  nextBoard[move.y][move.x] = movedPiece;
   return nextBoard;
 };
 
 const moveLeavesKingInCheck = (board, x, y, move, color) => {
-  const nextBoard = applyMoveForSafetyCheck(board, x, y, move.x, move.y);
+  const nextBoard = applyMoveForSafetyCheck(board, x, y, move);
   // A move that removes your own king is never legal.
   if (!findKing(nextBoard, color)) return true;
   return isKingInCheck(nextBoard, color);
 };
 
-const getLegalMoves = (board, x, y, color, takeSwitchActive) => {
-  return getPseudoLegalMoves(board, x, y, color, takeSwitchActive)
+const getLegalMoves = (board, x, y, color, takeSwitchActive, enPassantTargets = null) => {
+  return getPseudoLegalMoves(board, x, y, color, takeSwitchActive, enPassantTargets)
     .filter(move => {
       const kingSelfCapture = board[y][x] === `${color}K`
         && move.x === x && move.y === y
@@ -319,12 +359,12 @@ const getLegalMoves = (board, x, y, color, takeSwitchActive) => {
     });
 };
 
-const hasAnyLegalMove = (board, color) => {
+const hasAnyLegalMove = (board, color, enPassantTargets = null) => {
   for (let y = 0; y < board.length; y++) {
     for (let x = 0; x < board[y].length; x++) {
       const pieceCode = board[y][x];
       if (!pieceCode || PIECES[pieceCode].color !== color) continue;
-      const candidates = getPseudoLegalMoves(board, x, y, color, false);
+      const candidates = getPseudoLegalMoves(board, x, y, color, false, enPassantTargets);
       if (candidates.some(move => !moveLeavesKingInCheck(board, x, y, move, color))) return true;
     }
   }
@@ -367,7 +407,7 @@ const isRepeatedStationaryCheck = (previousTracker, currentTracker, color, execu
 };
 
 // Engine
-const resolveTurn = (currentBoard, wMoveOrig, bMoveOrig, previousCheckTracker = null) => {
+const resolveTurn = (currentBoard, wMoveOrig, bMoveOrig, previousCheckTracker = null, previousEnPassantTargets = createEmptyEnPassantTargets()) => {
   let nextBoard = currentBoard.map(row => [...row]);
   
   let wExecutes = true;
@@ -384,8 +424,20 @@ const resolveTurn = (currentBoard, wMoveOrig, bMoveOrig, previousCheckTracker = 
     bExecutes = wMoveOrig && wMoveOrig.toX === bMoveOrig.toX && wMoveOrig.toY === bMoveOrig.toY;
   }
 
-  const wMove = wExecutes ? wMoveOrig : null;
-  const bMove = bExecutes ? bMoveOrig : null;
+  const isValidEnPassantMove = (move, movingColor) => {
+    if (!move?.enPassant) return true;
+    const victimColor = movingColor === 'w' ? 'b' : 'w';
+    const target = previousEnPassantTargets?.[victimColor];
+    return Boolean(
+      target &&
+      target.pawnX === move.captureX && target.pawnY === move.captureY &&
+      target.targetX === move.toX && target.targetY === move.toY &&
+      currentBoard[move.captureY]?.[move.captureX] === `${victimColor}P` &&
+      !currentBoard[move.toY]?.[move.toX]
+    );
+  };
+  const wMove = wExecutes && isValidEnPassantMove(wMoveOrig, 'w') ? wMoveOrig : null;
+  const bMove = bExecutes && isValidEnPassantMove(bMoveOrig, 'b') ? bMoveOrig : null;
 
   let wPiece = null, bPiece = null;
   
@@ -445,6 +497,45 @@ const resolveTurn = (currentBoard, wMoveOrig, bMoveOrig, previousCheckTracker = 
     if (bMove) nextBoard[bMove.toY][bMove.toX] = promote(bPiece, bMove.toY);
   }
 
+  // En passant removes the pawn that just double-stepped. If that pawn also
+  // submitted a move in this simultaneous turn, remove it from its resolved
+  // landing square instead of leaving a captured pawn on the board.
+  const applyEnPassantCapture = (capturingMove, victimMove, victimPiece) => {
+    if (!capturingMove?.enPassant) return;
+    const { captureX, captureY } = capturingMove;
+    if (!Number.isInteger(captureX) || !Number.isInteger(captureY)) return;
+    const victimMoved = victimMove && victimMove.fromX === captureX && victimMove.fromY === captureY;
+    if (victimMoved) {
+      const victimLanding = victimMove.toY >= 0 && victimMove.toY < boardSize
+        ? nextBoard[victimMove.toY]?.[victimMove.toX]
+        : null;
+      if (victimLanding === victimPiece) nextBoard[victimMove.toY][victimMove.toX] = null;
+    } else if (nextBoard[captureY]?.[captureX] === victimPiece) {
+      nextBoard[captureY][captureX] = null;
+    }
+  };
+  applyEnPassantCapture(wMove, bMove, 'bP');
+  applyEnPassantCapture(bMove, wMove, 'wP');
+
+  // A new double-step replaces every older en-passant opportunity. Rights
+  // are only recorded when the pawn actually survives on its landing square.
+  const nextEnPassantTargets = createEmptyEnPassantTargets();
+  const recordDoubleStep = (move, piece, color) => {
+    if (piece !== `${color}P` || !move || move.fromX !== move.toX) return;
+    const startingRank = color === 'w' ? boardSize - 2 : 1;
+    const expectedLandingY = color === 'w' ? boardSize - 4 : 3;
+    if (boardSize < 6 || move.fromY !== startingRank || move.toY !== expectedLandingY) return;
+    if (nextBoard[move.toY]?.[move.toX] !== piece) return;
+    nextEnPassantTargets[color] = {
+      pawnX: move.toX,
+      pawnY: move.toY,
+      targetX: move.toX,
+      targetY: (move.fromY + move.toY) / 2
+    };
+  };
+  recordDoubleStep(wMove, wPiece, 'w');
+  recordDoubleStep(bMove, bPiece, 'b');
+
   let wKing = false, bKing = false;
   for(let y=0; y<nextBoard.length; y++) {
     for(let x=0; x<nextBoard[y].length; x++) {
@@ -467,8 +558,8 @@ const resolveTurn = (currentBoard, wMoveOrig, bMoveOrig, previousCheckTracker = 
     const executedMoves = [wMove, bMove].filter(Boolean);
     const whiteRepeatedCheck = isRepeatedStationaryCheck(previousCheckTracker, nextCheckTracker, 'w', executedMoves);
     const blackRepeatedCheck = isRepeatedStationaryCheck(previousCheckTracker, nextCheckTracker, 'b', executedMoves);
-    const whiteHasLegalMove = hasAnyLegalMove(nextBoard, 'w');
-    const blackHasLegalMove = hasAnyLegalMove(nextBoard, 'b');
+    const whiteHasLegalMove = hasAnyLegalMove(nextBoard, 'w', nextEnPassantTargets);
+    const blackHasLegalMove = hasAnyLegalMove(nextBoard, 'b', nextEnPassantTargets);
 
     // A king gets one checked turn to respond; the repeated stationary-check
     // rule then determines whether the position is checkmate.
@@ -480,7 +571,7 @@ const resolveTurn = (currentBoard, wMoveOrig, bMoveOrig, previousCheckTracker = 
              (!isKingInCheck(nextBoard, 'b') && !blackHasLegalMove)) status = 'draw';
   }
 
-  return { newBoard: nextBoard, status, checkTracker: nextCheckTracker };
+  return { newBoard: nextBoard, status, checkTracker: nextCheckTracker, enPassantTargets: nextEnPassantTargets };
 };
 
 // Work out which chosen moves actually landed on the resolved board. This
@@ -536,6 +627,7 @@ export default function App() {
   const [gameStatus, setGameStatus] = useState('playing'); 
   const [turn, setTurn] = useState(1);
   const [checkTracker, setCheckTracker] = useState({ w: null, b: null });
+  const [enPassantTargets, setEnPassantTargets] = useState(createEmptyEnPassantTargets);
   const [activeLocalPlayer, setActiveLocalPlayer] = useState('w');
   const [showInterstitial, setShowInterstitial] = useState(false);
   const [selectedSquare, setSelectedSquare] = useState(null);
@@ -659,6 +751,7 @@ export default function App() {
         setGameStatus(data.status);
         setTurn(data.turn);
         setCheckTracker(data.checkTracker ?? { w: null, b: null });
+        setEnPassantTargets(data.enPassantTargets ?? createEmptyEnPassantTargets());
         setRoomRole(data.host === user.uid ? 'host' : 'guest');
         setOnlineError('');
       } catch (error) {
@@ -694,11 +787,17 @@ export default function App() {
         // Someone else may already have resolved this turn.
         if (!latest.wLocked || !latest.bLocked || latest.status !== 'playing') return;
 
-        const { newBoard, status, checkTracker: nextCheckTracker } = resolveTurn(
+        const {
+          newBoard,
+          status,
+          checkTracker: nextCheckTracker,
+          enPassantTargets: nextEnPassantTargets
+        } = resolveTurn(
           JSON.parse(latest.board),
           latest.wMove,
           latest.bMove,
-          latest.checkTracker ?? { w: null, b: null }
+          latest.checkTracker ?? { w: null, b: null },
+          latest.enPassantTargets ?? createEmptyEnPassantTargets()
         );
 
         transaction.update(roomRef, {
@@ -709,6 +808,7 @@ export default function App() {
           bLocked: false,
           status,
           checkTracker: nextCheckTracker,
+          enPassantTargets: nextEnPassantTargets,
           turn: latest.turn + 1
         });
       });
@@ -745,7 +845,7 @@ export default function App() {
 
   useEffect(() => {
     if (view === 'local' && wLocked && bLocked && gameStatus === 'playing') {
-       const { newBoard, status, checkTracker: nextCheckTracker } = resolveTurn(board, wMove, bMove, checkTracker);
+       const { newBoard, status, checkTracker: nextCheckTracker, enPassantTargets: nextEnPassantTargets } = resolveTurn(board, wMove, bMove, checkTracker, enPassantTargets);
        const timer = window.setTimeout(() => {
            const animations = getResolvedMoveAnimations(board, newBoard, wMove, bMove);
            if (animations.length) {
@@ -754,6 +854,7 @@ export default function App() {
            setBoard(newBoard);
            setGameStatus(status);
            setCheckTracker(nextCheckTracker);
+           setEnPassantTargets(nextEnPassantTargets);
            setWMove(null); setBMove(null);
            setWLocked(false); setBLocked(false);
            setTurn(t => t + 1);
@@ -763,13 +864,13 @@ export default function App() {
        }, 100);
        return () => window.clearTimeout(timer);
     }
-  }, [wLocked, bLocked, view, board, wMove, bMove, gameStatus, checkTracker]);
+  }, [wLocked, bLocked, view, board, wMove, bMove, gameStatus, checkTracker, enPassantTargets]);
 
 
   const startLocal = () => {
     setBoard(getInitialBoard(boardSizeChoice)); setWMove(null); setBMove(null); setWLocked(false); setBLocked(false);
     setMoveAnimation(null);
-    setGameStatus('playing'); setTurn(1); setCheckTracker({ w: null, b: null }); setActiveLocalPlayer('w'); setShowInterstitial(false);
+    setGameStatus('playing'); setTurn(1); setCheckTracker({ w: null, b: null }); setEnPassantTargets(createEmptyEnPassantTargets()); setActiveLocalPlayer('w'); setShowInterstitial(false);
     setSelectedSquare(null); setLegalMoves([]); setTakeSwitchEnabled(false); setView('local');
   };
 
@@ -789,6 +890,7 @@ export default function App() {
         wMove: null, bMove: null,
         wLocked: false, bLocked: false,
         checkTracker: { w: null, b: null },
+        enPassantTargets: createEmptyEnPassantTargets(),
         status: 'playing', turn: 1
       });
       enterRoom(code, assignedHostColor, 'host', getInitialBoard(boardSizeChoice));
@@ -812,7 +914,7 @@ export default function App() {
     setBoardSizeChoice(normalizedBoard.length);
     setGuestJoined(false);
     setWMove(null); setBMove(null); setWLocked(false); setBLocked(false);
-    setGameStatus('playing'); setCheckTracker({ w: null, b: null });
+    setGameStatus('playing'); setCheckTracker({ w: null, b: null }); setEnPassantTargets(createEmptyEnPassantTargets());
     setSelectedSquare(null); setLegalMoves([]); setTakeSwitchEnabled(false);
     setRoomCode(code);
     setPlayerColor(color);
@@ -945,7 +1047,11 @@ export default function App() {
 
     const move = legalMoves.find(m => m.x === x && m.y === y);
     if (move && selectedSquare) {
-      const chosenMove = { fromX: selectedSquare.x, fromY: selectedSquare.y, toX: x, toY: y, ts: takeSwitchEnabled };
+      const chosenMove = {
+        fromX: selectedSquare.x, fromY: selectedSquare.y, toX: x, toY: y,
+        ts: takeSwitchEnabled,
+        ...(move.enPassant ? { enPassant: true, captureX: move.captureX, captureY: move.captureY } : {})
+      };
       if (color === 'w') setWMove(chosenMove);
       else setBMove(chosenMove);
       setSelectedSquare(null);
@@ -955,7 +1061,7 @@ export default function App() {
 
     if (board[y][x] && PIECES[board[y][x]].color === color) {
       setSelectedSquare({ x, y });
-      setLegalMoves(getLegalMoves(board, x, y, color, takeSwitchEnabled));
+      setLegalMoves(getLegalMoves(board, x, y, color, takeSwitchEnabled, enPassantTargets));
     } else {
       setSelectedSquare(null);
       setLegalMoves([]);
@@ -966,9 +1072,9 @@ export default function App() {
   useEffect(() => {
       if (selectedSquare) {
           const color = (view === 'local' ? activeLocalPlayer : playerColor) || 'w';
-          setLegalMoves(getLegalMoves(board, selectedSquare.x, selectedSquare.y, color, takeSwitchEnabled));
+          setLegalMoves(getLegalMoves(board, selectedSquare.x, selectedSquare.y, color, takeSwitchEnabled, enPassantTargets));
       }
-  }, [takeSwitchEnabled, selectedSquare, board, activeLocalPlayer, playerColor, view]);
+  }, [takeSwitchEnabled, selectedSquare, board, activeLocalPlayer, playerColor, view, enPassantTargets]);
 
 
   const lockInMove = async () => {
@@ -1310,6 +1416,8 @@ export default function App() {
                 <h2 className="text-xl sm:text-2xl font-bold uppercase mb-6 border-b border-current pb-2 pr-8">Rules & Resolution</h2>
                 <div className="space-y-4 text-sm sm:text-base leading-relaxed opacity-90">
                     <p><strong>Simultaneous Movement:</strong> Both players select their move blindly. When both lock in, moves resolve simultaneously based on the board state at the start of the turn.</p>
+                    <p><strong>Pawn moves (6×6, 7×7, and 8×8):</strong> A pawn may move one or two squares forward on its first move, provided both squares are empty. After that, it moves one square at a time.</p>
+                    <p><strong>En passant:</strong> On 6×6 and larger boards, if an opposing pawn moves two squares and finishes beside your pawn, you may capture it diagonally onto the square it passed over. This opportunity lasts for the next turn only.</p>
                     <p><strong>Check:</strong> Your king may not remain in check after your own selected move. Moves that leave your king threatened are not available. If your king is in check, you must choose a legal move that gets it out of check.</p>
                     <p><strong>Checkmate:</strong> Checkmate occurs when a king remains in check for two consecutive resolved turns from the same checking piece, while that piece and the king both stay on their same squares. The checked player gets one turn to escape. A position with no legal moves but no check is a stalemate draw. Capturing the king directly also remains an immediate win.</p>
                     <p><strong>King self-capture:</strong> When your king is in check, turn on Take Switch, select your king, then select its current square. This submits a self-capture using the Take Switch collision rule. If the opponent moves a piece onto that exact square in the same turn, your king wins the collision and captures that piece without moving. If the opponent does not target that square, your king remains in check.</p>
