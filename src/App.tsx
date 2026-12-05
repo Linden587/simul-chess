@@ -123,7 +123,6 @@ const getPseudoLegalMoves = (board, x, y, color, takeSwitchActive) => {
     jumps.forEach(([dx, dy]) => addIfValid(x + dx, y + dy));
   } else if (piece.type === 'K') {
     const dirs = [[-1,-1], [0,-1], [1,-1], [-1,0], [1,0], [-1,1], [0,1], [1,1]];
-    if (takeSwitchActive) dirs.push([0, 0]);
     dirs.forEach(([dx, dy]) => addIfValid(x + dx, y + dy));
   } else if (piece.type === 'R') {
     [[0,-1], [0,1], [-1,0], [1,0]].forEach(([dx, dy]) => slide(dx, dy));
@@ -135,10 +134,108 @@ const getPseudoLegalMoves = (board, x, y, color, takeSwitchActive) => {
   return moves;
 };
 
+// --- Check, king safety, and checkmate rules ---
+const findKing = (board, color) => {
+  const kingCode = color === 'w' ? 'wK' : 'bK';
+  for (let y = 0; y < 5; y++) {
+    for (let x = 0; x < 5; x++) {
+      if (board[y][x] === kingCode) return { x, y };
+    }
+  }
+  return null;
+};
+
+const isSquareAttacked = (board, targetX, targetY, attackingColor) => {
+  for (let y = 0; y < 5; y++) {
+    for (let x = 0; x < 5; x++) {
+      const pieceCode = board[y][x];
+      if (!pieceCode || PIECES[pieceCode].color !== attackingColor) continue;
+
+      const type = PIECES[pieceCode].type;
+      const dx = targetX - x;
+      const dy = targetY - y;
+      const absX = Math.abs(dx);
+      const absY = Math.abs(dy);
+
+      if (type === 'P') {
+        const pawnDirection = attackingColor === 'w' ? -1 : 1;
+        if (dy === pawnDirection && absX === 1) return true;
+        continue;
+      }
+      if (type === 'N' && ((absX === 1 && absY === 2) || (absX === 2 && absY === 1))) return true;
+      if (type === 'K' && Math.max(absX, absY) === 1) return true;
+
+      const isDiagonal = absX === absY && absX > 0;
+      const isStraight = (dx === 0) !== (dy === 0);
+      const canSlide = type === 'Q'
+        ? (isDiagonal || isStraight)
+        : type === 'R'
+          ? isStraight
+          : type === 'B'
+            ? isDiagonal
+            : false;
+      if (!canSlide) continue;
+
+      const stepX = Math.sign(dx);
+      const stepY = Math.sign(dy);
+      let pathX = x + stepX;
+      let pathY = y + stepY;
+      let blocked = false;
+      while (pathX !== targetX || pathY !== targetY) {
+        if (board[pathY][pathX]) {
+          blocked = true;
+          break;
+        }
+        pathX += stepX;
+        pathY += stepY;
+      }
+      if (!blocked) return true;
+    }
+  }
+  return false;
+};
+
+const isKingInCheck = (board, color) => {
+  const king = findKing(board, color);
+  if (!king) return false;
+  return isSquareAttacked(board, king.x, king.y, color === 'w' ? 'b' : 'w');
+};
+
+const applyMoveForSafetyCheck = (board, fromX, fromY, toX, toY) => {
+  const nextBoard = board.map(row => [...row]);
+  const piece = nextBoard[fromY][fromX];
+  if (!piece) return nextBoard;
+
+  nextBoard[fromY][fromX] = null;
+  let movedPiece = piece;
+  if (piece === 'wP' && toY === 0) movedPiece = 'wQ';
+  if (piece === 'bP' && toY === 4) movedPiece = 'bQ';
+  nextBoard[toY][toX] = movedPiece;
+  return nextBoard;
+};
+
+const moveLeavesKingInCheck = (board, x, y, move, color) => {
+  const nextBoard = applyMoveForSafetyCheck(board, x, y, move.x, move.y);
+  // A move that removes your own king is never legal.
+  if (!findKing(nextBoard, color)) return true;
+  return isKingInCheck(nextBoard, color);
+};
+
 const getLegalMoves = (board, x, y, color, takeSwitchActive) => {
-  // Completely bypass standard chess "check" and "checkmate" restrictions
-  // Players are explicitly allowed to move into or remain in threatened squares
-  return getPseudoLegalMoves(board, x, y, color, takeSwitchActive);
+  return getPseudoLegalMoves(board, x, y, color, takeSwitchActive)
+    .filter(move => !moveLeavesKingInCheck(board, x, y, move, color));
+};
+
+const hasAnyLegalMove = (board, color) => {
+  for (let y = 0; y < 5; y++) {
+    for (let x = 0; x < 5; x++) {
+      const pieceCode = board[y][x];
+      if (!pieceCode || PIECES[pieceCode].color !== color) continue;
+      const candidates = getPseudoLegalMoves(board, x, y, color, false);
+      if (candidates.some(move => !moveLeavesKingInCheck(board, x, y, move, color))) return true;
+    }
+  }
+  return false;
 };
 
 // Engine
@@ -228,9 +325,27 @@ const resolveTurn = (currentBoard, wMoveOrig, bMoveOrig) => {
   }
 
   let status = 'playing';
-  if (!wKing && !bKing) status = 'draw';
-  else if (!wKing) status = 'b_win';
-  else if (!bKing) status = 'w_win';
+  if (!wKing && !bKing) {
+    status = 'draw';
+  } else if (!wKing) {
+    status = 'b_win';
+  } else if (!bKing) {
+    status = 'w_win';
+  } else {
+    const whiteInCheck = isKingInCheck(nextBoard, 'w');
+    const blackInCheck = isKingInCheck(nextBoard, 'b');
+    const whiteHasLegalMove = hasAnyLegalMove(nextBoard, 'w');
+    const blackHasLegalMove = hasAnyLegalMove(nextBoard, 'b');
+    const whiteCheckmated = whiteInCheck && !whiteHasLegalMove;
+    const blackCheckmated = blackInCheck && !blackHasLegalMove;
+
+    if (whiteCheckmated && blackCheckmated) status = 'draw';
+    else if (whiteCheckmated) status = 'b_checkmate';
+    else if (blackCheckmated) status = 'w_checkmate';
+    // In this simultaneous-move variant, a side with no legal moves and
+    // no check cannot submit a move, so treat that position as stalemate.
+    else if (!whiteHasLegalMove || !blackHasLegalMove) status = 'draw';
+  }
 
   return { newBoard: nextBoard, status };
 };
@@ -490,6 +605,8 @@ export default function App() {
     : 'bg-[#F3EFE6] text-[#1C1C1C] border-[#D5CEC0]';
 
   const isFlipped = (view === 'local' && activeLocalPlayer === 'b') || (view === 'online' && playerColor === 'b');
+  const whiteInCheck = gameStatus === 'playing' && isKingInCheck(board, 'w');
+  const blackInCheck = gameStatus === 'playing' && isKingInCheck(board, 'b');
   const displayRows = isFlipped ? [4, 3, 2, 1, 0] : [0, 1, 2, 3, 4];
   const displayCols = isFlipped ? [4, 3, 2, 1, 0] : [0, 1, 2, 3, 4];
 
@@ -539,8 +656,8 @@ export default function App() {
           <div className="w-full max-w-lg flex flex-col gap-4">
              <div className="flex flex-col sm:flex-row justify-between items-start sm:items-end border-b border-current pb-2 px-1 gap-2">
                  <div className="text-sm font-mono uppercase w-full flex justify-between sm:block">
-                     <div>White: {wLocked ? 'Locked' : 'Thinking'}</div>
-                     <div>Black: {bLocked ? 'Locked' : 'Thinking'}</div>
+                     <div className={whiteInCheck ? 'text-red-500 font-bold' : ''}>White: {wLocked ? 'Locked' : 'Thinking'}{whiteInCheck ? ' · CHECK' : ''}</div>
+                     <div className={blackInCheck ? 'text-red-500 font-bold' : ''}>Black: {bLocked ? 'Locked' : 'Thinking'}{blackInCheck ? ' · CHECK' : ''}</div>
                  </div>
                  <div className="text-xl font-bold tracking-wider uppercase whitespace-nowrap">Turn {turn}</div>
              </div>
@@ -634,7 +751,10 @@ export default function App() {
              {gameStatus !== 'playing' && (
                  <div className={`mt-4 p-6 sm:p-8 border text-center ${theme === 'dark' ? 'border-[#2A2A2A] bg-[#1E1E1E]' : 'border-[#D5CEC0] bg-[#EAE4D7]'}`}>
                      <h2 className="text-2xl sm:text-3xl font-bold uppercase tracking-widest mb-6">
-                         {gameStatus === 'draw' ? 'Draw!' : gameStatus === 'w_win' ? 'White Wins!' : 'Black Wins!'}
+                         {gameStatus === 'draw' ? 'Draw!' :
+                          gameStatus === 'w_checkmate' ? 'Checkmate! White Wins!' :
+                          gameStatus === 'b_checkmate' ? 'Checkmate! Black Wins!' :
+                          gameStatus === 'w_win' ? 'White Wins!' : 'Black Wins!'}
                      </h2>
                      <button onClick={view === 'local' ? startLocal : () => setView('menu')} className="w-full sm:w-auto p-4 px-8 border border-current hover:bg-current hover:text-white dark:hover:text-black transition-colors uppercase font-bold tracking-wider">
                          Play Again
@@ -654,7 +774,9 @@ export default function App() {
                 <h2 className="text-xl sm:text-2xl font-bold uppercase mb-6 border-b border-current pb-2 pr-8">Rules & Resolution</h2>
                 <div className="space-y-4 text-sm sm:text-base leading-relaxed opacity-90">
                     <p><strong>Simultaneous Movement:</strong> Both players select their move blindly. When both lock in, moves resolve simultaneously based on the board state at the start of the turn.</p>
-                    <p><strong><span className="text-red-500 font-bold">NEW - Take Switch:</span></strong> Turning this on expands your piece's movement options to allow targeting ANY square in its geometry. <em>However</em>, the move will ONLY execute if the opponent moves a piece to that exact same destination square this turn. If the opponent targets a different square (even if an enemy piece is already there), your move aborts and your piece stays put.</p>
+                    <p><strong>Check:</strong> Your king may not remain in check after your own selected move. Moves that leave your king threatened are not available. If your king is in check, you must choose a legal move that gets it out of check.</p>
+                    <p><strong>Checkmate:</strong> If a king is in check and its side has no legal move to escape, the game ends in checkmate. A position with no legal moves but no check is a stalemate draw. Capturing the king directly also remains an immediate win in this game.</p>
+                    <p><strong><span className="text-red-500 font-bold">Take Switch:</span></strong> Turning this on expands your piece's movement options to allow targeting ANY square in its geometry. <em>However</em>, the move will ONLY execute if the opponent moves a piece to that exact same destination square this turn. If the opponent targets a different square (even if an enemy piece is already there), your move aborts and your piece stays put. Take Switch moves must still leave your own king safe.</p>
                     <p><strong>Assassin Rule:</strong> If a collision occurs and you used the Take Switch while your opponent didn't, your piece instantly destroys theirs regardless of standard piece value hierarchy (e.g., Pawn kills Queen). If both or neither used it, standard rank rules apply.</p>
                     <p><strong>Dodging:</strong> If you attack a square occupied by an enemy, but they move away simultaneously (without you using the Take Switch), your piece simply moves to that square without capturing.</p>
                     <p><strong>Collisions & Swaps:</strong> If pieces land on the same square, or swap positions, the higher value piece wins. Equal values destroy each other.</p>
