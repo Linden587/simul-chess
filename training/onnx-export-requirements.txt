@@ -1,0 +1,2 @@
+# Install into the existing training virtual environment when exporting ONNX.
+onnx>=1.16
