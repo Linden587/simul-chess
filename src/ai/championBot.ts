@@ -220,9 +220,10 @@ async function getLegalLogits(
 
   const session = await getSession();
   const encoded = encodeObservation(observation, perspective);
+  const ortRuntime = await import('onnxruntime-web');
   const outputs = await session.run({
-    board_planes: new ort.Tensor('float32', encoded.boardPlanes, [1, INPUT_CHANNELS, 8, 8]),
-    board_sizes: new ort.Tensor('float32', encoded.boardSizes, [1, 4]),
+    board_planes: new ortRuntime.Tensor('float32', encoded.boardPlanes, [1, INPUT_CHANNELS, 8, 8]),
+    board_sizes: new ortRuntime.Tensor('float32', encoded.boardSizes, [1, 4]),
   });
   const output = outputs.policy_logits;
   if (!output || !(output.data instanceof Float32Array) || output.data.length !== ACTION_COUNT) {
