@@ -38,7 +38,13 @@ def parse_args() -> argparse.Namespace:
         "--expected-games",
         type=int,
         default=18000,
-        help="require this games_trained value; use 0 to skip the count check",
+        help="require this games_trained value; use 0 to skip the total-game check",
+    )
+    parser.add_argument(
+        "--expected-games-per-size",
+        type=int,
+        default=4500,
+        help="require this number of training games for each board size",
     )
     return parser.parse_args()
 
@@ -86,7 +92,7 @@ def main() -> int:
             f"Checkpoint learner_temperature is {learner_temperature!r}; expected 1.15."
         )
     games_by_size = saved.get("games_trained_by_size")
-    expected_by_size = {"5": 4500, "6": 4500, "7": 4500, "8": 4500}
+    expected_by_size = {str(size): args.expected_games_per_size for size in (5, 6, 7, 8)}
     if games_by_size != expected_by_size:
         raise RuntimeError(
             "Checkpoint games_trained_by_size does not match the expected balanced "
