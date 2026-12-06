@@ -810,7 +810,7 @@ export default function App() {
               <p className="text-xs font-bold uppercase tracking-wider text-center">Bot difficulty</p>
               <div className="grid grid-cols-2 gap-2">
                 {[{ value: 'easy', label: 'Easy', detail: '18k games' }, { value: 'medium', label: 'Medium', detail: '43k games' }].map(option => (
-                  <button key={option.value} type="button" onClick={() => setBotDifficultyChoice(option.value)}
+                  <button key={option.value} type="button" onClick={() => setBotDifficultyChoice(option.value as BotDifficulty)}
                     aria-pressed={botDifficultyChoice === option.value}
                     className={`p-3 border text-center transition-colors ${botDifficultyChoice === option.value
                       ? (theme === 'dark' ? 'bg-[#EDEAE2] text-[#121212] border-[#EDEAE2]' : 'bg-[#1C1C1C] text-[#F3EFE6] border-[#1C1C1C]')
