@@ -97,12 +97,17 @@ export default function App() {
   const [board, setBoard] = useState(() => getInitialBoard(5));
   const [boardSizeChoice, setBoardSizeChoice] = useState(5);
   const [botColorChoice, setBotColorChoice] = useState('w');
+  const [botDifficultyChoice, setBotDifficultyChoice] = useState('medium');
+  const [activeBotDifficulty, setActiveBotDifficulty] = useState('medium');
   const [botThinking, setBotThinking] = useState(false);
   const [botError, setBotError] = useState('');
   const [gameHistory, setGameHistory] = useState([]);
   const [reviewRatings, setReviewRatings] = useState([]);
   const [reviewLoading, setReviewLoading] = useState(false);
   const [reviewError, setReviewError] = useState('');
+  const [reviewTurnIndex, setReviewTurnIndex] = useState(0);
+  const [reviewShowAfter, setReviewShowAfter] = useState(false);
+  const [reviewFocusColor, setReviewFocusColor] = useState('both');
   const [moveAnimation, setMoveAnimation] = useState(null);
   const [wMove, setWMove] = useState(null);
   const [bMove, setBMove] = useState(null);
@@ -379,7 +384,7 @@ export default function App() {
     setBotError('');
     const observation = { board, boardSize: board.length, checkTracker, enPassantTargets };
     const legalActions = getAllLegalActions(board, botColor, enPassantTargets);
-    void chooseChampionMove(observation, botColor, legalActions)
+    void chooseChampionMove(observation, botColor, legalActions, activeBotDifficulty)
       .then(({ action }) => {
         if (cancelled) return;
         if (botColor === 'w') {
@@ -403,7 +408,7 @@ export default function App() {
       });
 
     return () => { cancelled = true; };
-  }, [view, gameStatus, wLocked, bLocked, board, checkTracker, enPassantTargets, botColorChoice]);
+  }, [view, gameStatus, wLocked, bLocked, board, checkTracker, enPassantTargets, botColorChoice, activeBotDifficulty]);
 
   // Rate each selected move against the champion's policy preferences for
   // that exact position. This is a policy ranking, not deep-search analysis.
@@ -423,10 +428,10 @@ export default function App() {
             enPassantTargets: entry.enPassantTargetsBefore
           };
           const whiteAssessment = entry.whiteMove
-            ? await rateChampionMove(observation, 'w', entry.whiteLegalActions, entry.whiteMove)
+            ? await rateChampionMove(observation, 'w', entry.whiteLegalActions, entry.whiteMove, activeBotDifficulty)
             : null;
           const blackAssessment = entry.blackMove
-            ? await rateChampionMove(observation, 'b', entry.blackLegalActions, entry.blackMove)
+            ? await rateChampionMove(observation, 'b', entry.blackLegalActions, entry.blackMove, activeBotDifficulty)
             : null;
           ratings.push({ turn: entry.turn, whiteAssessment, blackAssessment });
         }
@@ -439,10 +444,11 @@ export default function App() {
     };
     void review();
     return () => { cancelled = true; };
-  }, [view, gameHistory]);
+  }, [view, gameHistory, activeBotDifficulty]);
 
 
   const startLocal = () => {
+    setActiveBotDifficulty('medium');
     setBoard(getInitialBoard(boardSizeChoice)); setWMove(null); setBMove(null); setWLocked(false); setBLocked(false);
     setMoveAnimation(null);
     setGameStatus('playing'); setTurn(1); setCheckTracker({ w: null, b: null }); setEnPassantTargets(createEmptyEnPassantTargets()); setActiveLocalPlayer('w'); setShowInterstitial(false);
@@ -452,6 +458,8 @@ export default function App() {
   };
 
   const startBot = () => {
+    setActiveBotDifficulty(botDifficultyChoice);
+    setReviewTurnIndex(0); setReviewShowAfter(false); setReviewFocusColor('both');
     setBoard(getInitialBoard(boardSizeChoice)); setWMove(null); setBMove(null); setWLocked(false); setBLocked(false);
     setMoveAnimation(null);
     setGameStatus('playing'); setTurn(1); setCheckTracker({ w: null, b: null }); setEnPassantTargets(createEmptyEnPassantTargets());
@@ -701,6 +709,23 @@ export default function App() {
       setSelectedSquare(null); setLegalMoves([]);
   };
 
+  const openReview = () => {
+    setReviewTurnIndex(0);
+    setReviewShowAfter(false);
+    setReviewFocusColor('both');
+    setView('review');
+  };
+  const selectedReviewEntry = gameHistory[reviewTurnIndex] || null;
+  const selectedReviewRating = reviewRatings[reviewTurnIndex] || null;
+  const formatReviewMove = (action, size) => action
+    ? `${String.fromCharCode(97 + action.fromX)}${size - action.fromY} → ${String.fromCharCode(97 + action.toX)}${size - action.toY}${action.ts ? ' · TAKE SWITCH' : ''}`
+    : 'No move submitted';
+  const reviewBadgeClass = assessment => assessment?.label === 'Good'
+    ? 'border-emerald-500 text-emerald-500 bg-emerald-500/10'
+    : assessment?.label === 'Bad'
+      ? 'border-red-500 text-red-500 bg-red-500/10'
+      : 'border-current opacity-75';
+
   const themeClasses = theme === 'dark' 
     ? 'bg-[#121212] text-[#EDEAE2] border-[#2A2A2A]' 
     : 'bg-[#F3EFE6] text-[#1C1C1C] border-[#D5CEC0]';
@@ -782,7 +807,20 @@ export default function App() {
                <MonitorSmartphone size={24} /> Pass & Play
             </button>
             <div className="border-t border-current pt-4 flex flex-col gap-3">
-              <p className="text-xs font-bold uppercase tracking-wider text-center">Play the champion bot as</p>
+              <p className="text-xs font-bold uppercase tracking-wider text-center">Bot difficulty</p>
+              <div className="grid grid-cols-2 gap-2">
+                {[{ value: 'easy', label: 'Easy', detail: '18k games' }, { value: 'medium', label: 'Medium', detail: '43k games' }].map(option => (
+                  <button key={option.value} type="button" onClick={() => setBotDifficultyChoice(option.value)}
+                    aria-pressed={botDifficultyChoice === option.value}
+                    className={`p-3 border text-center transition-colors ${botDifficultyChoice === option.value
+                      ? (theme === 'dark' ? 'bg-[#EDEAE2] text-[#121212] border-[#EDEAE2]' : 'bg-[#1C1C1C] text-[#F3EFE6] border-[#1C1C1C]')
+                      : 'border-current hover:opacity-70'}`}>
+                    <span className="block text-sm font-bold uppercase tracking-wider">{option.label}</span>
+                    <span className="block text-[10px] opacity-70 font-mono mt-1">{option.detail}</span>
+                  </button>
+                ))}
+              </div>
+              <p className="text-xs font-bold uppercase tracking-wider text-center">Play as</p>
               <div className="grid grid-cols-2 gap-2">
                 {[{value:'w',label:'White'},{value:'b',label:'Black'}].map(option => (
                   <button key={option.value} type="button" onClick={() => setBotColorChoice(option.value)}
@@ -795,9 +833,9 @@ export default function App() {
                 ))}
               </div>
               <button onClick={startBot} className="w-full flex items-center justify-center gap-3 p-4 sm:p-5 border border-current hover:bg-current hover:text-white dark:hover:text-black transition-colors uppercase font-bold tracking-wider">
-                <Bot size={22} /> Play Champion Bot
+                <Bot size={22} /> Play {botDifficultyChoice === 'easy' ? 'Easy' : 'Medium'} Bot
               </button>
-              <p className="text-xs opacity-60 text-center">Runs in your browser. Needs the champion model file in public/models.</p>
+              <p className="text-xs opacity-60 text-center">Runs locally in your browser. Easy and Medium models must be in public/models.</p>
             </div>
             <div className="border-t border-current my-1"></div>
             <div className="flex flex-col gap-2">
@@ -866,6 +904,7 @@ export default function App() {
                      <div className={blackInCheck ? 'text-red-500 font-bold' : ''}>Black: {bLocked ? 'Locked' : view === 'bot' && botColorChoice === 'w' && botThinking ? 'Bot thinking' : 'Thinking'}{blackInCheck ? ' · CHECK' : ''}</div>
                  </div>
                  <div className="text-right">
+                   {view === 'bot' && <div className="text-[10px] font-mono uppercase tracking-widest opacity-60">{activeBotDifficulty} bot</div>}
                    <div className="text-xl font-bold tracking-wider uppercase whitespace-nowrap">Turn {turn}</div>
                    {view === 'online' && gameStatus === 'playing' && wLocked && bLocked && (
                      <div className="text-xs font-mono uppercase opacity-70 whitespace-nowrap">Resolving…</div>
@@ -963,7 +1002,7 @@ export default function App() {
                       <h2 className="text-2xl sm:text-3xl font-black uppercase tracking-widest mb-3">{gameResultMessage}</h2>
                       <p className="text-xs sm:text-sm font-mono tracking-wider opacity-70 mb-6">{gameResultDetail}</p>
                       <button
-                        onClick={view === 'online' ? finishOnlineGame : () => setView('review')}
+                        onClick={view === 'online' ? finishOnlineGame : openReview}
                         className="w-full p-3 sm:p-4 border border-current hover:bg-current hover:text-white dark:hover:text-black transition-colors uppercase font-bold tracking-wider"
                       >
                         {view === 'online' ? 'Back to Menu' : 'Review Game'}
@@ -1029,7 +1068,7 @@ export default function App() {
           </div>
         )}
         {view === 'review' && (
-          <div className="w-full max-w-3xl flex flex-col gap-4">
+          <div className="w-full max-w-5xl flex flex-col gap-5">
             <div className="flex items-center justify-between border-b border-current pb-3">
               <div>
                 <h2 className="text-2xl font-bold uppercase tracking-wider">Game Review</h2>
@@ -1039,42 +1078,158 @@ export default function App() {
                 <ArrowLeft size={16}/> Menu
               </button>
             </div>
-            <p className="text-sm opacity-70">Ratings show how highly the champion policy ranked each selected move against the other legal moves in that position. They are model preferences, not guaranteed tactical evaluations.</p>
-            {reviewLoading && <p className="text-sm font-mono">Reviewing moves with the champion…</p>}
+            <p className="text-sm opacity-70">
+              Move quality is ranked by the {activeBotDifficulty} model among legal choices for that position. These are policy preferences, not guaranteed tactical evaluations.
+            </p>
+            {reviewLoading && <p className="text-sm font-mono">Scoring moves with the {activeBotDifficulty} model…</p>}
             {reviewError && <div role="alert" className="border border-red-500 text-red-500 p-3 text-sm">{reviewError}</div>}
-            {!reviewLoading && !reviewError && (
-              <div className="flex flex-col gap-2">
-                {gameHistory.map((entry, index) => {
-                  const rating = reviewRatings[index];
-                  const formatMove = action => action
-                    ? `${String.fromCharCode(97 + action.fromX)}${entry.boardBefore.length - action.fromY} → ${String.fromCharCode(97 + action.toX)}${entry.boardBefore.length - action.toY}${action.ts ? ' · TAKE SWITCH' : ''}`
-                    : 'No move';
-                  const badgeClass = assessment => assessment?.label === 'Good'
-                    ? 'border-emerald-500 text-emerald-500'
-                    : assessment?.label === 'Bad'
-                      ? 'border-red-500 text-red-500'
-                      : 'border-current opacity-70';
-                  return (
-                    <div key={entry.turn} className="border border-current p-3 sm:p-4 flex flex-col gap-3">
-                      <div className="flex items-center justify-between">
-                        <strong className="font-mono uppercase">Turn {entry.turn}</strong>
-                        <span className="text-xs opacity-60">{entry.status === 'playing' ? 'Resolved' : entry.status.replaceAll('_', ' ').toUpperCase()}</span>
+            {!reviewLoading && !reviewError && selectedReviewEntry && (
+              <>
+                <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_minmax(0,0.85fr)] gap-5 items-start">
+                  <section className="flex flex-col gap-3">
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <p className="text-xs uppercase tracking-widest opacity-60 font-mono">Selected turn</p>
+                        <h3 className="text-xl font-bold uppercase">Turn {selectedReviewEntry.turn}</h3>
                       </div>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        <div className="flex items-center justify-between gap-2">
-                          <div><p className="text-xs opacity-60 uppercase">White</p><p className="font-mono text-sm">{formatMove(entry.whiteMove)}</p></div>
-                          {rating?.whiteAssessment && <span className={`px-2 py-1 border text-xs font-bold uppercase ${badgeClass(rating.whiteAssessment)}`}>{rating.whiteAssessment.label}</span>}
-                        </div>
-                        <div className="flex items-center justify-between gap-2">
-                          <div><p className="text-xs opacity-60 uppercase">Black</p><p className="font-mono text-sm">{formatMove(entry.blackMove)}</p></div>
-                          {rating?.blackAssessment && <span className={`px-2 py-1 border text-xs font-bold uppercase ${badgeClass(rating.blackAssessment)}`}>{rating.blackAssessment.label}</span>}
-                        </div>
-                      </div>
+                      <span className="text-xs font-mono uppercase opacity-60">
+                        {selectedReviewEntry.status === 'playing' ? 'Resolved' : selectedReviewEntry.status.replaceAll('_', ' ')}
+                      </span>
                     </div>
-                  );
-                })}
-                {gameHistory.length === 0 && <p className="text-sm opacity-60">No resolved moves were recorded for this game.</p>}
-              </div>
+                    <div className="flex gap-2">
+                      <button onClick={() => setReviewShowAfter(false)} aria-pressed={!reviewShowAfter}
+                        className={`flex-1 p-2 border text-xs font-bold uppercase tracking-wider ${!reviewShowAfter ? 'bg-current/10 border-current' : 'border-current/40 opacity-65'}`}>
+                        Before moves
+                      </button>
+                      <button onClick={() => setReviewShowAfter(true)} aria-pressed={reviewShowAfter}
+                        className={`flex-1 p-2 border text-xs font-bold uppercase tracking-wider ${reviewShowAfter ? 'bg-current/10 border-current' : 'border-current/40 opacity-65'}`}>
+                        After resolution
+                      </button>
+                    </div>
+                    <div
+                      className={`w-full aspect-square max-w-[620px] border ${theme === 'dark' ? 'border-[#2A2A2A]' : 'border-[#D5CEC0]'} grid relative overflow-hidden`}
+                      style={{ gridTemplateRows: `repeat(${selectedReviewEntry.boardBefore.length}, minmax(0, 1fr))` }}
+                    >
+                      {(reviewShowAfter ? selectedReviewEntry.boardAfter : selectedReviewEntry.boardBefore).map((row, y) => (
+                        <div key={y} className="grid h-full" style={{ gridTemplateColumns: `repeat(${row.length}, minmax(0, 1fr))` }}>
+                          {row.map((piece, x) => (
+                            <div key={x} className={`relative flex items-center justify-center ${(x + y) % 2 === 1
+                              ? (theme === 'dark' ? 'bg-[#1E1E1E]' : 'bg-[#D5CEC0]')
+                              : (theme === 'dark' ? 'bg-[#2A2A2A]' : 'bg-[#EAE4D7]')}`}>
+                              {piece && <div className="w-3/4 h-3/4"><PieceIcon piece={piece} theme={theme} /></div>}
+                            </div>
+                          ))}
+                        </div>
+                      ))}
+                      {!reviewShowAfter && (
+                        <svg className="absolute inset-0 w-full h-full pointer-events-none z-10" viewBox="0 0 100 100" preserveAspectRatio="none">
+                          <defs>
+                            <marker id="review-white-arrow" markerWidth="5" markerHeight="5" refX="4" refY="2.5" orient="auto">
+                              <path d="M0,0 L5,2.5 L0,5 z" fill="#22c55e" />
+                            </marker>
+                            <marker id="review-black-arrow" markerWidth="5" markerHeight="5" refX="4" refY="2.5" orient="auto">
+                              <path d="M0,0 L5,2.5 L0,5 z" fill="#f97316" />
+                            </marker>
+                          </defs>
+                          {[
+                            { color: 'w', move: selectedReviewEntry.whiteMove, stroke: '#22c55e', marker: 'url(#review-white-arrow)' },
+                            { color: 'b', move: selectedReviewEntry.blackMove, stroke: '#f97316', marker: 'url(#review-black-arrow)' }
+                          ].filter(item => item.move && (reviewFocusColor === 'both' || reviewFocusColor === item.color)).map(item => {
+                            const size = selectedReviewEntry.boardBefore.length;
+                            return (
+                              <g key={item.color}>
+                                <line
+                                  x1={(item.move.fromX + 0.5) * 100 / size}
+                                  y1={(item.move.fromY + 0.5) * 100 / size}
+                                  x2={(item.move.toX + 0.5) * 100 / size}
+                                  y2={(item.move.toY + 0.5) * 100 / size}
+                                  stroke={item.stroke}
+                                  strokeWidth="1.8"
+                                  strokeLinecap="round"
+                                  strokeDasharray={item.move.ts ? '2 1.5' : undefined}
+                                  markerEnd={item.marker}
+                                  opacity="0.95"
+                                />
+                                <circle cx={(item.move.fromX + 0.5) * 100 / size} cy={(item.move.fromY + 0.5) * 100 / size} r="2.2" fill={item.stroke} />
+                              </g>
+                            );
+                          })}
+                        </svg>
+                      )}
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <button disabled={reviewTurnIndex <= 0} onClick={() => { setReviewTurnIndex(index => Math.max(0, index - 1)); setReviewShowAfter(false); setReviewFocusColor('both'); }}
+                        className="px-3 py-2 border border-current disabled:opacity-30 text-xs font-bold uppercase">← Previous</button>
+                      <span className="text-xs font-mono opacity-60">{reviewTurnIndex + 1} / {gameHistory.length}</span>
+                      <button disabled={reviewTurnIndex >= gameHistory.length - 1} onClick={() => { setReviewTurnIndex(index => Math.min(gameHistory.length - 1, index + 1)); setReviewShowAfter(false); setReviewFocusColor('both'); }}
+                        className="px-3 py-2 border border-current disabled:opacity-30 text-xs font-bold uppercase">Next →</button>
+                    </div>
+                    <p className="text-[11px] opacity-60 font-mono uppercase">Green = White · Orange = Black · Dashed = Take Switch</p>
+                  </section>
+
+                  <section className="flex flex-col gap-3">
+                    <h3 className="text-sm font-bold uppercase tracking-widest">Move assessments</h3>
+                    {[
+                      { color: 'w', label: 'White', move: selectedReviewEntry.whiteMove, assessment: selectedReviewRating?.whiteAssessment, tint: 'border-emerald-500' },
+                      { color: 'b', label: 'Black', move: selectedReviewEntry.blackMove, assessment: selectedReviewRating?.blackAssessment, tint: 'border-orange-500' }
+                    ].map(item => (
+                      <button key={item.color} type="button"
+                        onClick={() => { setReviewFocusColor(item.color); setReviewShowAfter(false); }}
+                        aria-pressed={reviewFocusColor === item.color}
+                        className={`w-full text-left border p-4 flex flex-col gap-2 transition-colors ${reviewFocusColor === item.color ? 'bg-current/10 ' : ''}${item.tint}`}>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-bold uppercase tracking-widest">{item.label}</span>
+                          {item.assessment && <span className={`px-2 py-1 border text-xs font-bold uppercase ${reviewBadgeClass(item.assessment)}`}>{item.assessment.label}</span>}
+                        </div>
+                        <p className="font-mono text-lg">{formatReviewMove(item.move, selectedReviewEntry.boardBefore.length)}</p>
+                        {item.move && item.assessment && (
+                          <div className="flex items-center justify-between text-xs opacity-70">
+                            <span>{Math.round(item.assessment.percentile * 100)}th percentile of legal moves</span>
+                            <span>{item.assessment.label === 'Good' ? 'Top quarter' : item.assessment.label === 'Bad' ? 'Bottom quarter' : 'Middle half'}</span>
+                          </div>
+                        )}
+                        {item.move?.ts && <span className="text-[10px] uppercase tracking-wider text-red-500">Take Switch used</span>}
+                        {!item.move && <span className="text-xs opacity-50">No move submitted</span>}
+                      </button>
+                    ))}
+                    <div className="border border-current/30 p-4 text-xs opacity-70 leading-relaxed">
+                      A move is rated by where its policy logit ranks among the legal moves in the same position. It is not a search engine and does not prove the move is tactically best.
+                    </div>
+                  </section>
+                </div>
+
+                <section className="border border-current/40">
+                  <div className="p-3 border-b border-current/30 flex items-center justify-between">
+                    <h3 className="text-sm font-bold uppercase tracking-widest">All turns</h3>
+                    <span className="text-xs opacity-60 font-mono">{gameHistory.length} turns</span>
+                  </div>
+                  <div className="max-h-80 overflow-y-auto divide-y divide-current/15">
+                    {gameHistory.map((entry, index) => {
+                      const rating = reviewRatings[index];
+                      return (
+                        <button key={entry.turn} type="button"
+                          onClick={() => { setReviewTurnIndex(index); setReviewShowAfter(false); setReviewFocusColor('both'); }}
+                          className={`w-full p-3 text-left grid grid-cols-[56px_minmax(0,1fr)_minmax(0,1fr)] gap-2 items-center ${index === reviewTurnIndex ? 'bg-current/10 border-l-4 border-current' : 'hover:bg-current/5'}`}>
+                          <span className="font-mono text-xs opacity-60">T{entry.turn}</span>
+                          <span className="min-w-0">
+                            <span className="block text-[10px] uppercase opacity-55">White</span>
+                            <span className="block font-mono text-xs truncate">{formatReviewMove(entry.whiteMove, entry.boardBefore.length)}</span>
+                            {rating?.whiteAssessment && <span className="text-[10px] uppercase font-bold">{rating.whiteAssessment.label}</span>}
+                          </span>
+                          <span className="min-w-0">
+                            <span className="block text-[10px] uppercase opacity-55">Black</span>
+                            <span className="block font-mono text-xs truncate">{formatReviewMove(entry.blackMove, entry.boardBefore.length)}</span>
+                            {rating?.blackAssessment && <span className="text-[10px] uppercase font-bold">{rating.blackAssessment.label}</span>}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </section>
+              </>
+            )}
+            {!reviewLoading && !reviewError && gameHistory.length === 0 && (
+              <p className="text-sm opacity-60">No resolved turns were recorded for this game.</p>
             )}
           </div>
         )}
