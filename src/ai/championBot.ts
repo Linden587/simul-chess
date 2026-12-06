@@ -1,4 +1,4 @@
-import * as ort from 'onnxruntime-web';
+import type * as ort from 'onnxruntime-web';
 import { PIECES, getLegalMoves } from '../game/engine';
 
 export type Color = 'w' | 'b';
@@ -29,6 +29,7 @@ export type BotObservation = {
 const BOARD_CAPACITY = 8;
 const INPUT_CHANNELS = 20;
 const ACTION_COUNT = 64 * 64 * 2;
+const BOT_TEMPERATURE = 1.15; // Matches the relative-v1 trainer's learner temperature.
 const MODEL_URL = import.meta.env.BASE_URL + 'models/simul-chess-champion-18000.onnx';
 
 let sessionPromise: Promise<ort.InferenceSession> | null = null;
@@ -47,7 +48,8 @@ function getSession(): Promise<ort.InferenceSession> {
       if (bytes.byteLength < 1024) {
         throw new Error('The champion model file is empty or incomplete.');
       }
-      return ort.InferenceSession.create(new Uint8Array(bytes), {
+      const ortRuntime = await import('onnxruntime-web');
+      return ortRuntime.InferenceSession.create(new Uint8Array(bytes), {
         executionProviders: ['wasm'],
         graphOptimizationLevel: 'all',
       });
@@ -251,7 +253,7 @@ export async function chooseChampionMove(
   const result = await getLegalLogits(observation, perspective, legalActions);
   const values = result.ids.map((id) => result.logits[id]);
   const maxLogit = Math.max(...values);
-  const weights = values.map((value) => Math.exp(value - maxLogit));
+  const weights = values.map((value) => Math.exp((value - maxLogit) / BOT_TEMPERATURE));
   const total = weights.reduce((sum, value) => sum + value, 0);
   let sample = Math.random() * total;
   let selectedPosition = weights.length - 1;
