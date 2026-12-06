@@ -1,41 +1,23 @@
 # Champion bot + game review integration
 
-## What this adds
+## Current feature-branch implementation
 
-- A local "Play Champion Bot" mode for 5x5, 6x6, 7x7, and 8x8.
-- The user chooses White or Black.
-- Both sides choose independently from the same pre-resolution board. The bot never receives the human's pending move.
-- Legal actions and simultaneous resolution stay in the existing TypeScript engine.
-- A post-game review labels each move Good, Neutral, or Bad using the champion policy's rank among legal moves. These are model-preference labels, not deep-search proof of move quality.
-- The ONNX model runs in the browser with ONNX Runtime Web. No game moves are sent to a remote inference server.
+- Adds a local Champion Bot mode for 5x5, 6x6, 7x7, and 8x8.
+- The human and bot choose independently from the same pre-resolution board. The bot does not receive the human's pending action.
+- Legal actions and simultaneous resolution use the existing TypeScript game engine.
+- Completed local games are recorded for review.
+- Review labels are policy-preference labels (Good, Neutral, Bad), not deep-search proof of move quality.
 
-## Model asset required
+## Model integration still needs verification
 
-The checkpoint itself is not committed to Git. Export the preserved checkpoint on your computer:
+The browser inference and action encoding in `src/ai/championBot.ts` are an integration scaffold. They must be checked against the exact local training implementation and the saved 18,000-game checkpoint before the bot is used for meaningful play.
 
-```powershell
-training\.venv\Scripts\python.exe -m pip install onnx
-training\.venv\Scripts\python.exe .\training\export_champion_onnx.py
-```
+Do not export or deploy a model yet. The exact training source file `training/model.py` is not tracked in the repository, and the earlier provisional exporter was removed rather than leaving an unverified model architecture in the branch.
 
-The exporter expects:
+To finish the integration, compare the user's actual local `training/model.py`, checkpoint metadata, observation encoding, action mapping, and training-time sampling temperature. Then implement an exporter for that exact model, export the ONNX model locally, and test matching logits/actions in Python and the browser.
 
-`training/champions/simul-chess-champion-18000.pt`
-
-It writes:
+The intended asset path is:
 
 `public/models/simul-chess-champion-18000.onnx`
 
-Commit that generated ONNX file before deploying. The app gives a readable error if the model asset has not been added yet.
-
-## Install and test
-
-```powershell
-npm.cmd install
-npm.cmd run build
-npm.cmd run dev
-```
-
-Choose a board size, choose your color in the Champion Bot panel, and start a game. After the game ends, choose Review Game.
-
-The review classifies the top quarter of policy-ranked legal moves as Good and the bottom quarter as Bad; the middle half is Neutral. It is a lightweight first review, not a tactical search engine.
+Do not commit the original PyTorch `.pt` checkpoint to the public repository.
