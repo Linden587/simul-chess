@@ -29,24 +29,30 @@ export type BotObservation = {
 const BOARD_CAPACITY = 8;
 const INPUT_CHANNELS = 20;
 const ACTION_COUNT = 64 * 64 * 2;
+export type BotDifficulty = 'easy' | 'medium';
+
 const BOT_TEMPERATURE = 1.15; // Matches the relative-v1 trainer's learner temperature.
-const MODEL_URL = import.meta.env.BASE_URL + 'models/simul-chess-champion-18000.onnx';
+const MODEL_URLS: Record<BotDifficulty, string> = {
+  easy: import.meta.env.BASE_URL + 'models/simul-chess-easy-18000.onnx',
+  medium: import.meta.env.BASE_URL + 'models/simul-chess-medium-43000.onnx',
+};
 
-let sessionPromise: Promise<ort.InferenceSession> | null = null;
+const sessionPromises: Partial<Record<BotDifficulty, Promise<ort.InferenceSession>>> = {};
 
-function getSession(): Promise<ort.InferenceSession> {
-  if (!sessionPromise) {
-    sessionPromise = (async () => {
-      const response = await fetch(MODEL_URL);
+function getSession(difficulty: BotDifficulty): Promise<ort.InferenceSession> {
+  if (!sessionPromises[difficulty]) {
+    const modelUrl = MODEL_URLS[difficulty];
+    sessionPromises[difficulty] = (async () => {
+      const response = await fetch(modelUrl);
       if (!response.ok) {
         throw new Error(
-          'The champion model file is missing. Export your 18,000-game checkpoint to ' +
-          'public/models/simul-chess-champion-18000.onnx, then rebuild the app.'
+          `The ${difficulty} bot model is missing. Expected ${modelUrl}. ` +
+          'Export the matching checkpoint into public/models and rebuild the app.'
         );
       }
       const bytes = await response.arrayBuffer();
       if (bytes.byteLength < 1024) {
-        throw new Error('The champion model file is empty or incomplete.');
+        throw new Error(`The ${difficulty} bot model file is empty or incomplete.`);
       }
       const ortRuntime = await import('onnxruntime-web');
       return ortRuntime.InferenceSession.create(new Uint8Array(bytes), {
@@ -54,11 +60,11 @@ function getSession(): Promise<ort.InferenceSession> {
         graphOptimizationLevel: 'all',
       });
     })().catch((error) => {
-      sessionPromise = null;
+      delete sessionPromises[difficulty];
       throw error;
     });
   }
-  return sessionPromise;
+  return sessionPromises[difficulty]!;
 }
 
 function validateObservation(observation: BotObservation, perspective: Color): number {
@@ -206,7 +212,8 @@ export function getAllLegalActions(
 async function getLegalLogits(
   observation: BotObservation,
   perspective: Color,
-  legalActions: SimulAction[]
+  legalActions: SimulAction[],
+  difficulty: BotDifficulty
 ): Promise<{ actions: SimulAction[]; ids: number[]; logits: Float32Array }> {
   if (!legalActions.length) throw new Error('The engine supplied no legal moves for the champion bot.');
   const size = validateObservation(observation, perspective);
@@ -218,7 +225,7 @@ async function getLegalLogits(
     throw new Error('A legal move mapped outside the champion policy output.');
   }
 
-  const session = await getSession();
+  const session = await getSession(difficulty);
   const encoded = encodeObservation(observation, perspective);
   const ortRuntime = await import('onnxruntime-web');
   const outputs = await session.run({
@@ -249,9 +256,10 @@ function assessSelectedMove(ids: number[], logits: Float32Array, selectedId: num
 export async function chooseChampionMove(
   observation: BotObservation,
   perspective: Color,
-  legalActions: SimulAction[]
+  legalActions: SimulAction[],
+  difficulty: BotDifficulty = 'medium'
 ): Promise<{ action: SimulAction; assessment: MoveAssessment }> {
-  const result = await getLegalLogits(observation, perspective, legalActions);
+  const result = await getLegalLogits(observation, perspective, legalActions, difficulty);
   const values = result.ids.map((id) => result.logits[id]);
   const maxLogit = Math.max(...values);
   const weights = values.map((value) => Math.exp((value - maxLogit) / BOT_TEMPERATURE));
@@ -276,9 +284,10 @@ export async function rateChampionMove(
   observation: BotObservation,
   perspective: Color,
   legalActions: SimulAction[],
-  selectedAction: SimulAction
+  selectedAction: SimulAction,
+  difficulty: BotDifficulty = 'medium'
 ): Promise<MoveAssessment> {
-  const result = await getLegalLogits(observation, perspective, legalActions);
+  const result = await getLegalLogits(observation, perspective, legalActions, difficulty);
   const selectedId = actionToId(selectedAction, perspective, observation.boardSize);
   return assessSelectedMove(result.ids, result.logits, selectedId);
 }
