@@ -3,7 +3,7 @@ import { initializeApp } from 'firebase/app';
 import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
 import { getFirestore, doc, setDoc, onSnapshot, updateDoc, getDoc, runTransaction } from 'firebase/firestore';
 import { Info, Moon, Sun, MonitorSmartphone, Globe, Copy, X, Power, Share2, Bot, ArrowLeft } from 'lucide-react';
-import { chooseChampionMove, getAllLegalActions, rateChampionMove } from './ai/championBot';
+import { chooseChampionMove, getAllLegalActions, rateChampionMove, type BotDifficulty } from './ai/championBot';
 import {
   PIECES,
   SUPPORTED_BOARD_SIZES,
@@ -97,8 +97,8 @@ export default function App() {
   const [board, setBoard] = useState(() => getInitialBoard(5));
   const [boardSizeChoice, setBoardSizeChoice] = useState(5);
   const [botColorChoice, setBotColorChoice] = useState('w');
-  const [botDifficultyChoice, setBotDifficultyChoice] = useState('medium');
-  const [activeBotDifficulty, setActiveBotDifficulty] = useState('medium');
+  const [botDifficultyChoice, setBotDifficultyChoice] = useState<BotDifficulty>('medium');
+  const [activeBotDifficulty, setActiveBotDifficulty] = useState<BotDifficulty>('medium');
   const [botThinking, setBotThinking] = useState(false);
   const [botError, setBotError] = useState('');
   const [gameHistory, setGameHistory] = useState([]);
