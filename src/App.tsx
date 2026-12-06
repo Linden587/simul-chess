@@ -398,11 +398,12 @@ export default function App() {
         else setBLocked(false);
       })
       .finally(() => {
-        if (!cancelled) setBotThinking(false);
+        // Clear the spinner even if the bot-lock update caused this effect to clean up.
+        setBotThinking(false);
       });
 
     return () => { cancelled = true; };
-  }, [view, gameStatus, botThinking, wLocked, bLocked, board, checkTracker, enPassantTargets, botColorChoice]);
+  }, [view, gameStatus, wLocked, bLocked, board, checkTracker, enPassantTargets, botColorChoice]);
 
   // Rate each selected move against the champion's policy preferences for
   // that exact position. This is a policy ranking, not deep-search analysis.
