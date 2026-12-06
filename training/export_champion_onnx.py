@@ -75,6 +75,24 @@ def main() -> int:
             f"Checkpoint model_config is {saved.get('model_config')!r}; "
             f"expected {MODEL_CONFIG!r}."
         )
+    if saved.get("training_mode") != "opponent_pool_mixed_v1":
+        raise RuntimeError(
+            "Checkpoint training_mode does not identify the color-relative mixed-board "
+            f"opponent-pool run: {saved.get('training_mode')!r}"
+        )
+    learner_temperature = saved.get("learner_temperature")
+    if not isinstance(learner_temperature, (int, float)) or abs(learner_temperature - 1.15) > 1e-8:
+        raise RuntimeError(
+            f"Checkpoint learner_temperature is {learner_temperature!r}; expected 1.15."
+        )
+    games_by_size = saved.get("games_trained_by_size")
+    expected_by_size = {"5": 4500, "6": 4500, "7": 4500, "8": 4500}
+    if games_by_size != expected_by_size:
+        raise RuntimeError(
+            "Checkpoint games_trained_by_size does not match the expected balanced "
+            f"18,000-game champion: {games_by_size!r}"
+        )
+
     games_trained = saved.get("games_trained")
     if not isinstance(games_trained, int):
         raise RuntimeError("Checkpoint is missing the games_trained metadata.")
