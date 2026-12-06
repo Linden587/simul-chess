@@ -2,7 +2,8 @@ import React, { useState, useEffect, useRef } from 'react';
 import { initializeApp } from 'firebase/app';
 import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
 import { getFirestore, doc, setDoc, onSnapshot, updateDoc, getDoc, runTransaction } from 'firebase/firestore';
-import { Info, Moon, Sun, MonitorSmartphone, Globe, Copy, X, Power, Share2 } from 'lucide-react';
+import { Info, Moon, Sun, MonitorSmartphone, Globe, Copy, X, Power, Share2, Bot, ArrowLeft } from 'lucide-react';
+import { chooseChampionMove, getAllLegalActions, rateChampionMove } from './ai/championBot';
 import {
   PIECES,
   SUPPORTED_BOARD_SIZES,
@@ -95,6 +96,13 @@ export default function App() {
   
   const [board, setBoard] = useState(() => getInitialBoard(5));
   const [boardSizeChoice, setBoardSizeChoice] = useState(5);
+  const [botColorChoice, setBotColorChoice] = useState('w');
+  const [botThinking, setBotThinking] = useState(false);
+  const [botError, setBotError] = useState('');
+  const [gameHistory, setGameHistory] = useState([]);
+  const [reviewRatings, setReviewRatings] = useState([]);
+  const [reviewLoading, setReviewLoading] = useState(false);
+  const [reviewError, setReviewError] = useState('');
   const [moveAnimation, setMoveAnimation] = useState(null);
   const [wMove, setWMove] = useState(null);
   const [bMove, setBMove] = useState(null);
@@ -321,9 +329,22 @@ export default function App() {
   }, [view, roomCode, user, roomRole, wLocked, bLocked, gameStatus, turn]);
 
   useEffect(() => {
-    if (view === 'local' && wLocked && bLocked && gameStatus === 'playing') {
+    if ((view === 'local' || view === 'bot') && wLocked && bLocked && gameStatus === 'playing') {
        const { newBoard, status, checkTracker: nextCheckTracker, enPassantTargets: nextEnPassantTargets } = resolveTurn(board, wMove, bMove, checkTracker, enPassantTargets);
        const timer = window.setTimeout(() => {
+           const historyEntry = {
+             turn,
+             boardBefore: board.map(row => [...row]),
+             checkTrackerBefore: JSON.parse(JSON.stringify(checkTracker)),
+             enPassantTargetsBefore: JSON.parse(JSON.stringify(enPassantTargets)),
+             whiteMove: wMove ? { ...wMove } : null,
+             blackMove: bMove ? { ...bMove } : null,
+             whiteLegalActions: getAllLegalActions(board, 'w', enPassantTargets),
+             blackLegalActions: getAllLegalActions(board, 'b', enPassantTargets),
+             boardAfter: newBoard.map(row => [...row]),
+             status
+           };
+           setGameHistory(previous => [...previous, historyEntry]);
            const animations = getResolvedMoveAnimations(board, newBoard, wMove, bMove);
            if (animations.length) {
              setMoveAnimation({ id: ++moveAnimationIdRef.current, moves: animations, started: false });
@@ -336,19 +357,107 @@ export default function App() {
            setWLocked(false); setBLocked(false);
            setTurn(t => t + 1);
            setActiveLocalPlayer('w');
-           setShowInterstitial(status === 'playing');
+           setShowInterstitial(view === 'local' && status === 'playing');
            setTakeSwitchEnabled(false);
        }, 100);
        return () => window.clearTimeout(timer);
     }
-  }, [wLocked, bLocked, view, board, wMove, bMove, gameStatus, checkTracker, enPassantTargets]);
+  }, [wLocked, bLocked, view, board, wMove, bMove, gameStatus, checkTracker, enPassantTargets, turn]);
+
+  // Both players choose independently from the same pre-resolution state.
+  // The champion is not given the human's pending action.
+  useEffect(() => {
+    if (view !== 'bot' || gameStatus !== 'playing' || botThinking) return;
+    const humanColor = botColorChoice;
+    const botColor = humanColor === 'w' ? 'b' : 'w';
+    const humanLocked = humanColor === 'w' ? wLocked : bLocked;
+    const botLocked = botColor === 'w' ? wLocked : bLocked;
+    if (!humanLocked || botLocked) return;
+
+    let cancelled = false;
+    setBotThinking(true);
+    setBotError('');
+    const observation = { board, boardSize: board.length, checkTracker, enPassantTargets };
+    const legalActions = getAllLegalActions(board, botColor, enPassantTargets);
+    void chooseChampionMove(observation, botColor, legalActions)
+      .then(({ action }) => {
+        if (cancelled) return;
+        if (botColor === 'w') {
+          setWMove(action);
+          setWLocked(true);
+        } else {
+          setBMove(action);
+          setBLocked(true);
+        }
+      })
+      .catch(error => {
+        if (cancelled) return;
+        console.error('Champion bot failed:', error);
+        setBotError(error?.message || 'The champion bot could not make a move.');
+        if (humanColor === 'w') setWLocked(false);
+        else setBLocked(false);
+      })
+      .finally(() => {
+        if (!cancelled) setBotThinking(false);
+      });
+
+    return () => { cancelled = true; };
+  }, [view, gameStatus, botThinking, wLocked, bLocked, board, checkTracker, enPassantTargets, botColorChoice]);
+
+  // Rate each selected move against the champion's policy preferences for
+  // that exact position. This is a policy ranking, not deep-search analysis.
+  useEffect(() => {
+    if (view !== 'review') return;
+    let cancelled = false;
+    const review = async () => {
+      setReviewLoading(true);
+      setReviewError('');
+      try {
+        const ratings = [];
+        for (const entry of gameHistory) {
+          const observation = {
+            board: entry.boardBefore,
+            boardSize: entry.boardBefore.length,
+            checkTracker: entry.checkTrackerBefore,
+            enPassantTargets: entry.enPassantTargetsBefore
+          };
+          const whiteAssessment = entry.whiteMove
+            ? await rateChampionMove(observation, 'w', entry.whiteLegalActions, entry.whiteMove)
+            : null;
+          const blackAssessment = entry.blackMove
+            ? await rateChampionMove(observation, 'b', entry.blackLegalActions, entry.blackMove)
+            : null;
+          ratings.push({ turn: entry.turn, whiteAssessment, blackAssessment });
+        }
+        if (!cancelled) setReviewRatings(ratings);
+      } catch (error) {
+        if (!cancelled) setReviewError(error?.message || 'Could not score this game.');
+      } finally {
+        if (!cancelled) setReviewLoading(false);
+      }
+    };
+    void review();
+    return () => { cancelled = true; };
+  }, [view, gameHistory]);
 
 
   const startLocal = () => {
     setBoard(getInitialBoard(boardSizeChoice)); setWMove(null); setBMove(null); setWLocked(false); setBLocked(false);
     setMoveAnimation(null);
     setGameStatus('playing'); setTurn(1); setCheckTracker({ w: null, b: null }); setEnPassantTargets(createEmptyEnPassantTargets()); setActiveLocalPlayer('w'); setShowInterstitial(false);
-    setSelectedSquare(null); setLegalMoves([]); setTakeSwitchEnabled(false); setView('local');
+    setSelectedSquare(null); setLegalMoves([]); setTakeSwitchEnabled(false);
+    setGameHistory([]); setReviewRatings([]); setReviewError(''); setBotError('');
+    setView('local');
+  };
+
+  const startBot = () => {
+    setBoard(getInitialBoard(boardSizeChoice)); setWMove(null); setBMove(null); setWLocked(false); setBLocked(false);
+    setMoveAnimation(null);
+    setGameStatus('playing'); setTurn(1); setCheckTracker({ w: null, b: null }); setEnPassantTargets(createEmptyEnPassantTargets());
+    setActiveLocalPlayer(botColorChoice); setShowInterstitial(false);
+    setSelectedSquare(null); setLegalMoves([]); setTakeSwitchEnabled(false);
+    setGameHistory([]); setReviewRatings([]); setReviewError(''); setBotError(''); setBotThinking(false);
+    setView('bot');
   };
 
   const createRoom = async () => {
@@ -517,7 +626,7 @@ export default function App() {
     // In local mode, use the player whose turn it is. In online mode, use this
     // browser's assigned color. Keeping these separate avoids the local default
     // (white) accidentally overriding a black online player's identity.
-    const color = view === 'local' ? activeLocalPlayer : playerColor;
+    const color = view === 'local' ? activeLocalPlayer : view === 'bot' ? botColorChoice : playerColor;
     if (!color) return;
     const hasLocked = color === 'w' ? wLocked : bLocked;
     if (hasLocked) return;
@@ -548,18 +657,24 @@ export default function App() {
   // Re-calculate legal moves instantly if Take Switch changes while a square is selected
   useEffect(() => {
       if (selectedSquare) {
-          const color = (view === 'local' ? activeLocalPlayer : playerColor) || 'w';
+          const color = (view === 'local' ? activeLocalPlayer : view === 'bot' ? botColorChoice : playerColor) || 'w';
           setLegalMoves(getLegalMoves(board, selectedSquare.x, selectedSquare.y, color, takeSwitchEnabled, enPassantTargets));
       }
   }, [takeSwitchEnabled, selectedSquare, board, activeLocalPlayer, playerColor, view, enPassantTargets]);
 
 
   const lockInMove = async () => {
-      const isW = (view === 'local' && activeLocalPlayer === 'w') || (view === 'online' && playerColor === 'w');
-      
+      const isW = (view === 'local' && activeLocalPlayer === 'w') ||
+        (view === 'bot' && botColorChoice === 'w') ||
+        (view === 'online' && playerColor === 'w');
+
       if (view === 'local') {
           if (isW) { setWLocked(true); setActiveLocalPlayer('b'); setShowInterstitial(true); setTakeSwitchEnabled(false); }
           else { setBLocked(true); setTakeSwitchEnabled(false); }
+      } else if (view === 'bot') {
+          if (isW) setWLocked(true);
+          else setBLocked(true);
+          setTakeSwitchEnabled(false);
       } else {
           if (!db || !roomCode) {
             setOnlineError('The room connection is missing. Return to the menu and rejoin.');
@@ -589,7 +704,9 @@ export default function App() {
     ? 'bg-[#121212] text-[#EDEAE2] border-[#2A2A2A]' 
     : 'bg-[#F3EFE6] text-[#1C1C1C] border-[#D5CEC0]';
 
-  const isFlipped = (view === 'local' && activeLocalPlayer === 'b') || (view === 'online' && playerColor === 'b');
+  const isFlipped = (view === 'local' && activeLocalPlayer === 'b') ||
+    (view === 'bot' && botColorChoice === 'b') ||
+    (view === 'online' && playerColor === 'b');
   const whiteInCheck = gameStatus === 'playing' && isKingInCheck(board, 'w');
   const blackInCheck = gameStatus === 'playing' && isKingInCheck(board, 'b');
   const boardCoordinates = Array.from({ length: board.length }, (_, index) => index);
@@ -602,9 +719,11 @@ export default function App() {
       : null;
   const gameResultMessage = gameStatus === 'draw'
     ? 'DRAW'
-    : view === 'online' && playerColor && winningColor
+    : (view === 'online' && playerColor && winningColor)
       ? (playerColor === winningColor ? 'YOU WIN' : 'YOU LOSE')
-      : `${winningColor === 'w' ? 'WHITE' : 'BLACK'} WINS`;
+      : (view === 'bot' && winningColor)
+        ? (botColorChoice === winningColor ? 'YOU WIN' : 'YOU LOSE')
+        : `${winningColor === 'w' ? 'WHITE' : 'BLACK'} WINS`;
   const gameResultDetail = gameStatus.includes('checkmate')
     ? 'CHECKMATE'
     : gameStatus === 'draw'
@@ -626,6 +745,9 @@ export default function App() {
       </header>
 
       <main className="flex-1 flex flex-col items-center justify-center p-4 relative">
+        {view === 'bot' && botError && (
+          <div role="alert" className="w-full max-w-lg mb-4 border border-red-500 text-red-500 p-3 text-sm break-words">{botError}</div>
+        )}
         {onlineError && (
           <div role="alert" className="w-full max-w-lg mb-4 border border-red-500 text-red-500 p-3 text-sm break-words">
             {onlineError}
@@ -658,6 +780,24 @@ export default function App() {
             <button onClick={startLocal} className="w-full flex items-center justify-center gap-3 p-4 sm:p-5 border border-current hover:bg-current hover:text-white dark:hover:text-black transition-colors uppercase font-bold tracking-wider">
                <MonitorSmartphone size={24} /> Pass & Play
             </button>
+            <div className="border-t border-current pt-4 flex flex-col gap-3">
+              <p className="text-xs font-bold uppercase tracking-wider text-center">Play the champion bot as</p>
+              <div className="grid grid-cols-2 gap-2">
+                {[{value:'w',label:'White'},{value:'b',label:'Black'}].map(option => (
+                  <button key={option.value} type="button" onClick={() => setBotColorChoice(option.value)}
+                    aria-pressed={botColorChoice === option.value}
+                    className={`p-3 border uppercase text-sm font-bold tracking-wider transition-colors ${botColorChoice === option.value
+                      ? (theme === 'dark' ? 'bg-[#EDEAE2] text-[#121212] border-[#EDEAE2]' : 'bg-[#1C1C1C] text-[#F3EFE6] border-[#1C1C1C]')
+                      : 'border-current hover:opacity-70'}`}>
+                    {option.label}
+                  </button>
+                ))}
+              </div>
+              <button onClick={startBot} className="w-full flex items-center justify-center gap-3 p-4 sm:p-5 border border-current hover:bg-current hover:text-white dark:hover:text-black transition-colors uppercase font-bold tracking-wider">
+                <Bot size={22} /> Play Champion Bot
+              </button>
+              <p className="text-xs opacity-60 text-center">Runs in your browser. Needs the champion model file in public/models.</p>
+            </div>
             <div className="border-t border-current my-1"></div>
             <div className="flex flex-col gap-2">
               <p className="text-xs font-bold uppercase tracking-wider text-center">Host plays as</p>
@@ -717,12 +857,12 @@ export default function App() {
           </div>
         )}
 
-        {view !== 'menu' && (
+        {view !== 'menu' && view !== 'review' && (
           <div className="w-full max-w-lg flex flex-col gap-4">
              <div className="flex flex-col sm:flex-row justify-between items-start sm:items-end border-b border-current pb-2 px-1 gap-2">
                  <div className="text-sm font-mono uppercase w-full flex justify-between sm:block">
-                     <div className={whiteInCheck ? 'text-red-500 font-bold' : ''}>White: {wLocked ? 'Locked' : 'Thinking'}{whiteInCheck ? ' · CHECK' : ''}</div>
-                     <div className={blackInCheck ? 'text-red-500 font-bold' : ''}>Black: {bLocked ? 'Locked' : 'Thinking'}{blackInCheck ? ' · CHECK' : ''}</div>
+                     <div className={whiteInCheck ? 'text-red-500 font-bold' : ''}>White: {wLocked ? 'Locked' : view === 'bot' && botColorChoice === 'b' && botThinking ? 'Bot thinking' : 'Thinking'}{whiteInCheck ? ' · CHECK' : ''}</div>
+                     <div className={blackInCheck ? 'text-red-500 font-bold' : ''}>Black: {bLocked ? 'Locked' : view === 'bot' && botColorChoice === 'w' && botThinking ? 'Bot thinking' : 'Thinking'}{blackInCheck ? ' · CHECK' : ''}</div>
                  </div>
                  <div className="text-right">
                    <div className="text-xl font-bold tracking-wider uppercase whitespace-nowrap">Turn {turn}</div>
@@ -759,8 +899,12 @@ export default function App() {
                             const isSelected = selectedSquare?.x === x && selectedSquare?.y === y;
                             const isLegal = legalMoves.some(m => m.x === x && m.y === y);
                             
-                            const myMove = (view === 'local' && activeLocalPlayer === 'w') || (view === 'online' && playerColor === 'w') ? wMove : 
-                                           (view === 'local' && activeLocalPlayer === 'b') || (view === 'online' && playerColor === 'b') ? bMove : null;
+                            const myMove = (view === 'local' && activeLocalPlayer === 'w') ||
+                                           (view === 'bot' && botColorChoice === 'w') ||
+                                           (view === 'online' && playerColor === 'w') ? wMove :
+                                           (view === 'local' && activeLocalPlayer === 'b') ||
+                                           (view === 'bot' && botColorChoice === 'b') ||
+                                           (view === 'online' && playerColor === 'b') ? bMove : null;
                             const isPendingDest = myMove && myMove.toX === x && myMove.toY === y;
                             const isPendingSource = myMove && myMove.fromX === x && myMove.fromY === y;
 
@@ -818,10 +962,10 @@ export default function App() {
                       <h2 className="text-2xl sm:text-3xl font-black uppercase tracking-widest mb-3">{gameResultMessage}</h2>
                       <p className="text-xs sm:text-sm font-mono tracking-wider opacity-70 mb-6">{gameResultDetail}</p>
                       <button
-                        onClick={view === 'local' ? startLocal : finishOnlineGame}
+                        onClick={view === 'online' ? finishOnlineGame : () => setView('review')}
                         className="w-full p-3 sm:p-4 border border-current hover:bg-current hover:text-white dark:hover:text-black transition-colors uppercase font-bold tracking-wider"
                       >
-                        {view === 'local' ? 'Play Again' : 'Back to Menu'}
+                        {view === 'online' ? 'Back to Menu' : 'Review Game'}
                       </button>
                     </div>
                   </div>
@@ -852,7 +996,7 @@ export default function App() {
                          )}
                      </div>
                  )}
-                 {view === 'local' && <div className="hidden sm:block" />} {/* Spacer for local mode */}
+                 {(view === 'local' || view === 'bot') && <div className="hidden sm:block" />} {/* Spacer for local modes */}
 
                  <div className="flex flex-col sm:flex-row justify-end gap-2">
                      <button onClick={view === 'online' ? leaveRoom : () => setView('menu')} className="p-4 sm:p-3 border border-current hover:opacity-70 uppercase text-sm font-bold tracking-wider w-full sm:w-auto">
@@ -869,7 +1013,8 @@ export default function App() {
                                  <Power size={18} /> Take Switch
                              </button>
 
-                             {( (view === 'local' && ((activeLocalPlayer==='w' && wMove) || (activeLocalPlayer==='b' && bMove))) || 
+                             {( (view === 'local' && ((activeLocalPlayer==='w' && wMove) || (activeLocalPlayer==='b' && bMove))) ||
+                                (view === 'bot' && ((botColorChoice==='w' && wMove && !wLocked) || (botColorChoice==='b' && bMove && !bLocked))) ||
                                 (view === 'online' && ((playerColor==='w' && wMove && !wLocked) || (playerColor==='b' && bMove && !bLocked))) ) && (
                                  <button onClick={lockInMove} className={`p-4 sm:p-3 flex-1 sm:flex-none hover:opacity-80 transition-opacity uppercase text-sm font-bold tracking-wider border-l border-current ${theme === 'dark' ? 'bg-[#EDEAE2] text-[#121212]' : 'bg-[#1C1C1C] text-[#F3EFE6]'}`}>
                                      Confirm
@@ -880,6 +1025,56 @@ export default function App() {
                  </div>
              </div>
 
+          </div>
+        )}
+        {view === 'review' && (
+          <div className="w-full max-w-3xl flex flex-col gap-4">
+            <div className="flex items-center justify-between border-b border-current pb-3">
+              <div>
+                <h2 className="text-2xl font-bold uppercase tracking-wider">Game Review</h2>
+                <p className="text-xs opacity-60 font-mono mt-1">{boardSizeChoice}×{boardSizeChoice} · {gameHistory.length} resolved turns</p>
+              </div>
+              <button onClick={() => setView('menu')} className="p-3 border border-current hover:opacity-70 flex items-center gap-2 uppercase text-xs font-bold">
+                <ArrowLeft size={16}/> Menu
+              </button>
+            </div>
+            <p className="text-sm opacity-70">Ratings show how highly the champion policy ranked each selected move against the other legal moves in that position. They are model preferences, not guaranteed tactical evaluations.</p>
+            {reviewLoading && <p className="text-sm font-mono">Reviewing moves with the champion…</p>}
+            {reviewError && <div role="alert" className="border border-red-500 text-red-500 p-3 text-sm">{reviewError}</div>}
+            {!reviewLoading && !reviewError && (
+              <div className="flex flex-col gap-2">
+                {gameHistory.map((entry, index) => {
+                  const rating = reviewRatings[index];
+                  const formatMove = action => action
+                    ? `${String.fromCharCode(97 + action.fromX)}${entry.boardBefore.length - action.fromY} → ${String.fromCharCode(97 + action.toX)}${entry.boardBefore.length - action.toY}${action.ts ? ' · TAKE SWITCH' : ''}`
+                    : 'No move';
+                  const badgeClass = assessment => assessment?.label === 'Good'
+                    ? 'border-emerald-500 text-emerald-500'
+                    : assessment?.label === 'Bad'
+                      ? 'border-red-500 text-red-500'
+                      : 'border-current opacity-70';
+                  return (
+                    <div key={entry.turn} className="border border-current p-3 sm:p-4 flex flex-col gap-3">
+                      <div className="flex items-center justify-between">
+                        <strong className="font-mono uppercase">Turn {entry.turn}</strong>
+                        <span className="text-xs opacity-60">{entry.status === 'playing' ? 'Resolved' : entry.status.replaceAll('_', ' ').toUpperCase()}</span>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <div><p className="text-xs opacity-60 uppercase">White</p><p className="font-mono text-sm">{formatMove(entry.whiteMove)}</p></div>
+                          {rating?.whiteAssessment && <span className={`px-2 py-1 border text-xs font-bold uppercase ${badgeClass(rating.whiteAssessment)}`}>{rating.whiteAssessment.label}</span>}
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <div><p className="text-xs opacity-60 uppercase">Black</p><p className="font-mono text-sm">{formatMove(entry.blackMove)}</p></div>
+                          {rating?.blackAssessment && <span className={`px-2 py-1 border text-xs font-bold uppercase ${badgeClass(rating.blackAssessment)}`}>{rating.blackAssessment.label}</span>}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+                {gameHistory.length === 0 && <p className="text-sm opacity-60">No resolved moves were recorded for this game.</p>}
+              </div>
+            )}
           </div>
         )}
       </main>
