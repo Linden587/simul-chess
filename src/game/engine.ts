@@ -279,14 +279,19 @@ export const moveLeavesKingInCheck = (board, x, y, move, color) => {
 };
 
 export const getLegalMoves = (board, x, y, color, takeSwitchActive, enPassantTargets = null) => {
+  const movingKing = board[y][x] === `${color}K`;
   return getPseudoLegalMoves(board, x, y, color, takeSwitchActive, enPassantTargets)
     .filter(move => {
-      const kingSelfCapture = board[y][x] === `${color}K`
-        && move.x === x && move.y === y
-        && takeSwitchActive && isKingInCheck(board, color);
-      // Self-capture deliberately leaves the king in place; the opponent must
-      // target that same square for the Take Switch collision to resolve.
-      return kingSelfCapture || !moveLeavesKingInCheck(board, x, y, move, color);
+      if (movingKing && takeSwitchActive) {
+        // A Take Switch king move only executes if the opponent also chooses
+        // this destination. If it does, the single piece guarding that square
+        // can be removed in the collision; two or more remaining attackers
+        // would still leave the king in check. Count attackers after the
+        // hypothetical move so a captured piece on the destination is excluded.
+        const candidateBoard = applyMoveForSafetyCheck(board, x, y, move);
+        return getCheckingPieces(candidateBoard, color).length <= 1;
+      }
+      return !moveLeavesKingInCheck(board, x, y, move, color);
     });
 };
 
