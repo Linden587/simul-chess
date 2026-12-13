@@ -39,7 +39,7 @@ service cloud.firestore {
         && request.resource.data.hostColor in ['w', 'b']
         && request.resource.data.keys().hasAll([
           'host', 'guest', 'hostColor', 'board', 'wMove', 'bMove',
-          'wLocked', 'bLocked', 'checkTracker', 'status', 'turn'
+          'wLocked', 'bLocked', 'checkTracker', 'enPassantTargets', 'status', 'turn'
         ]);
 
       // A player may read their room, including after a refresh, so they can
@@ -80,7 +80,7 @@ service cloud.firestore {
           && resource.data.bLocked == true
           && changesOnly([
             'board', 'wMove', 'bMove', 'wLocked', 'bLocked',
-            'checkTracker', 'status', 'turn'
+            'checkTracker', 'enPassantTargets', 'status', 'turn'
           ])
           && request.resource.data.turn == resource.data.turn + 1
           && request.resource.data.wLocked == false
